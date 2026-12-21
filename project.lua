@@ -487,11 +487,11 @@ local function helper_build_grenade_spots(local_ctx)
             local pos = eye + dir * step
             local f = trace.line(eye, pos)
             if f and f < 0.999 then
-                table.insert(spots, { pos = pos, step = step, hit_fraction = f, type = "grenade_impact" })
+                table.insert(spots, { pos = pos, step = step, hit_fraction = f, ["type"] = "grenade_impact" })
                 break
             end
             if i % 5 == 0 then
-                table.insert(spots, { pos = pos, step = step, type = "grenade_marker" })
+                table.insert(spots, { pos = pos, step = step, ["type"] = "grenade_marker" })
             end
         end
     end
@@ -543,7 +543,7 @@ local function helper_build_terrain_spots(local_ctx)
         local finish = start + dir * 60
         local f = trace.line(start, finish)
         if f and f < 0.999 then
-            table.insert(spots, { pos = start + dir * (f * 60), yaw = test_yaw, dist = f * 60, type = "terrain_wall" })
+            table.insert(spots, { pos = start + dir * (f * 60), yaw = test_yaw, dist = f * 60, ["type"] = "terrain_wall" })
         end
     end
     HELPER_CACHE.terrain_spots = spots
