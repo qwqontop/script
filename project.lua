@@ -33,6 +33,10 @@ local S = {
     comp_recoil_pp = 0, comp_recoil_py = 0, comp_plist_p = 1, comp_plist_hb = "head",
     wallbang_scan_points = 5, wallbang_scan_radius = 0.8,
     nospread_srv = false,
+    fastrun = true, fastrun_speed = 75, fastrun_hold = 0.14, fastrun_stopping = false,
+    fastrun_orig = nil, fastrun_until = 0, cur_spd = 0,
+    instant_fire = true, instant_min_p = 0.62, instant_ts = 0, instant_count = 0,
+    wallbang_instant = true, wallbang_lethal_p = 0.45,
     aa_on = true, aa_pitch_mode = "Auto", aa_yaw_mode = "Auto", aa_desync = 86,
     aa_lag = 12, aa_var = 35, aa_jitter = true, aa_def = true, aa_inv = false,
     anti_peek = true, anti_peek_angle_deg = 180, anti_peek_choke_boost = true,
@@ -452,7 +456,9 @@ local compute_exact_spread = function(local_ctx, wep, dist)
     local d = math.max(dist or 0, 1)
     local strength = clamp(S.comp_strength, 10, 200) / 100
     local k = S.comp_k or 1
-    local sigma = (total / 2) * k / strength
+    local mv_spd = local_ctx and local_ctx.spd or 0
+    local move_k = 1 + clamp(mv_spd / 600, 0, 1) * 0.35
+    local sigma = (total / 2) * k / strength * move_k
     if S.exploit_no_spread then sigma = sigma / S.exploit_no_spread_k end
     if S.nospread_srv then sigma = sigma * 0.25 end
     local dx, dy = 0, 0
@@ -475,6 +481,7 @@ local compute_exact_spread = function(local_ctx, wep, dist)
     local sig_rad = math.rad(sigma)
     local ed_full = math.rad(math.sqrt(cdx * cdx + cdy * cdy))
     local comp_eff = S.spread_comp and clamp(S.comp_strength / 100 * 0.8, 0, 0.8) or 0
+    if S.fastrun and mv_spd > 16 then comp_eff = math.min(comp_eff * (1 + clamp(mv_spd / 400, 0, 1) * 0.12), 0.9) end
     local ed = ed_full * (1 - comp_eff)
     local p = {}
     for hb, r in pairs(HB_RADIUS) do
@@ -544,6 +551,41 @@ local plist_recompensate = function(enemy, eval, comp)
     S.comp_plist_p = base_p
     S.comp_plist_hb = hb
     return base_p
+end
+local instant_fire_apply = function(enemy, eval, comp, tdb)
+    if not S.instant_fire or not eval or not comp or not comp.p then return false end
+    if not tdb or tdb.misses >= S.baim_after then return false end
+    local hb = eval.hitbox
+    local p = comp.p[hb] or 0
+    if p <= 0 then return false end
+    local hp = eval.enemy_hp or 999
+    local lethal = eval.dmg and eval.dmg >= hp
+    local wall_ready = S.wallbang_instant and eval.wb and eval.valid_wb and eval.dmg and eval.dmg >= (eval.min_dmg or 1)
+    local body_p = math.max(comp.p.chest or 0, comp.p.pelvis or 0)
+    local best_p = math.max(p, body_p)
+    local ready = best_p >= S.instant_min_p or wall_ready or (lethal and best_p >= S.wallbang_lethal_p)
+    if not ready then return false end
+    local hc_floor = (wall_ready or lethal) and 40 or 5
+    local hc_exact = clamp(math.floor(best_p * 100), hc_floor, 99)
+    local md_exact = math.max(1, math.min(eval.min_dmg or 1, eval.dmg or 1))
+    for _, h in ipairs({ "head", "chest", "pelvis" }) do
+        try(rage.override_hitbox_hitchance, h, hc_exact)
+    end
+    plist.set(enemy, "Override min damage", md_exact)
+    if lethal then
+        plist.set(enemy, "Override hitboxes", { hb })
+        plist.set(enemy, "High priority", true)
+        try(rage.override_force_safe_point, false)
+    end
+    if wall_ready then
+        plist.set(enemy, "Override safe point", eval.dmg >= hp and "-" or plist.get(enemy, "Override safe point"))
+    end
+    S.cur_hc = hc_exact
+    S.cur_dmg = md_exact
+    S.instant_ts = globals.curtime()
+    S.instant_count = S.instant_count + 1
+    S.exploit_force_fire = true
+    return true
 end
 local get_info_cached = function(slot, enemy)
     local now = globals.curtime()
@@ -1237,6 +1279,7 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
             end
         end
         plist_recompensate(enemy, eval, comp)
+        instant_fire_apply(enemy, eval, comp, tdb)
     end
     if c.hp and c.hp <= 25 then
         plist.set(enemy, "High priority", true)
@@ -1247,12 +1290,51 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
     tdb.last_mode = chosen_mode
     tdb.last_reason = chosen_reason
     tdb.last_score = chosen_score + (priority_boost or 0)
+    if S.instant_ts and globals.curtime() - S.instant_ts < 0.2 then tdb.last_score = tdb.last_score + 25 end
     S.cur_mode = chosen_mode
     S.cur_angle = chosen_yaw
     S.cur_hitbox = tdb.last_hb
     S.cur_wb = tdb.last_wb
     S.cur_wb_walls = tdb.last_wb_walls
     return tdb.last_score
+end
+local get_humanoid = function()
+    local lp = update_local_player()
+    if not lp then return nil end
+    local char = try(function() return lp.Character end)
+    if not char then return nil end
+    return try(function() return char:FindFirstChildOfClass("Humanoid") end)
+end
+local fastrun_restore = function()
+    if not S.fastrun_stopping then return end
+    local h = get_humanoid()
+    if h and S.fastrun_orig then try(function() h.WalkSpeed = S.fastrun_orig end) end
+    S.fastrun_stopping = false
+end
+local fastrun_stop = function()
+    local h = get_humanoid()
+    if not h then return end
+    if not S.fastrun_orig then S.fastrun_orig = try(function() return h.WalkSpeed end) or 16 end
+    if not S.fastrun_stopping then S.fastrun_stopping = true end
+    try(function() h.WalkSpeed = 0 end)
+    S.fastrun_until = globals.curtime() + (S.fastrun_hold or 0.14)
+end
+local fastrun_tick = function(local_ctx)
+    if not S.fastrun then fastrun_restore() return end
+    local h = get_humanoid()
+    if not h then return end
+    local now = globals.curtime()
+    S.cur_spd = local_ctx.spd or 0
+    if S.fastrun_stopping then
+        if now < S.fastrun_until then return end
+        fastrun_restore()
+    end
+    if not S.fastrun_orig then S.fastrun_orig = try(function() return h.WalkSpeed end) or 16 end
+    if S.cur_spd < 2 and not try(mod(rage, "get_target")) then
+        try(function() h.WalkSpeed = S.fastrun_orig end)
+    else
+        try(function() h.WalkSpeed = S.fastrun_speed end)
+    end
 end
 local resolver_tick = function()
     if not S.res_on then plist.reset_all() return end
@@ -1379,6 +1461,8 @@ local exploit_tick = function()
     local lp = local_ctx.player
     local wep = get_wep()
     adaptive_bhop_tick(local_ctx)
+    fastrun_tick(local_ctx)
+    if S.exploit_force_fire and now - (S.instant_ts or 0) > 0.15 then S.exploit_force_fire = false end
     adaptive_no_recoil_tick(local_ctx, wep)
     adaptive_no_spread_tick(local_ctx, wep)
     if S.exploit_auto_reload and wep then
@@ -1638,6 +1722,7 @@ end
 local setup_events = function()
     client.set_event_callback("aim_fire", function(e)
         S.shots = S.shots + 1
+        fastrun_stop()
         local slot = e.target or 0
         local c = DB[slot]
         if c and c.tdb then c.tdb.last_shot_ts = globals.curtime() end
@@ -1860,6 +1945,7 @@ local build_ui = function()
     local tag_text = misc_sec:new_textbox("Tag Text", "text", S.tag_text, function(v) S.tag_text = v end)
     local tag_anim = misc_sec:new_combobox("Animation", { "Static", "Marquee", "Typewriter" }, S.tag_anim, function(v) S.tag_anim = v end)
     local tag_speed = misc_sec:new_slider("Tag Speed", 100, 1000, S.tag_speed, 0, "ms", function(v) S.tag_speed = v end)
+    local tag_speed = misc_sec:new_slider("Max char Speed", 10, 100, S.fastrun_speed, 0, "studs/s", function(v) S.fastrun_speed = v end)
     local aud_on = aud_sec:new_toggle("Enable Audio", S.aud_on, function(v) S.aud_on = v end)
     local aud_hs = aud_sec:new_combobox("Hitsound", { "skeet", "neverlose", "bell", "bubble", "fatality" }, S.aud_hs, function(v)
         S.aud_hs = v
@@ -2136,9 +2222,10 @@ end
 update_tag()
 try(mod(sounds, "override_hitsound"), S.aud_hs, 1.0, S.aud_pitch / 100)
 try(mod(sounds, "override_killsound"), S.aud_ks, 1.0, 1.0)
-notify({ Title = "HvH Auto v13 Loaded", Text = "Engine spread/recoil compensation + plist recomp + engine wallbang", Duration = 3, Sound = true })
+notify({ Title = "HvH Auto v14 Loaded", Text = "Fastrun + move-aware spread comp + instant fire/wallbang + engine recoil comp", Duration = 3, Sound = true })
 HVENV = { S = S, recoil_advance = recoil_advance, recoil_reset = recoil_reset,
     compute_exact_spread = compute_exact_spread, trace_wallbang = trace_wallbang,
     plist_recompensate = plist_recompensate, spread_seed = spread_seed,
-    calc_spread_offset = calc_spread_offset, MAT_PEN = MAT_PEN, MAT_MAXT = MAT_MAXT }
-pcall(function() client.log("[HvH] v13 Loaded. Ported decompiled engine spread/recoil math (SpreadSeed, UniformRandomStream, CalculateSpreadOffset, GenerateRecoilTable, KickBack, PenetrationMaterials) into API-side compensation.") end)
+    calc_spread_offset = calc_spread_offset, MAT_PEN = MAT_PEN, MAT_MAXT = MAT_MAXT,
+    instant_fire_apply = instant_fire_apply, fastrun_tick = fastrun_tick, fastrun_stop = fastrun_stop }
+pcall(function() client.log("[HvH] v14 Loaded. Fastrun + movement-aware spread compensation + instant fire/wallbang + ported engine spread/recoil math.") end)
