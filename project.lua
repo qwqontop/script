@@ -139,7 +139,8 @@ local get_local_ctx = function()
     local pitch, yaw = client.get_pitch_yaw()
     local p_deg = math.deg(pitch or 0)
     local y_deg = math.deg(yaw or 0)
-    local eye = try(client.eye_position) or (lpos + Vector3.new(0, 1.5, 0))
+    local ex, eyy, ez = try(client.eye_position)
+    local eye = (type(ex) == "number") and Vector3.new(ex, eyy or 0, ez or 0) or (lpos + Vector3.new(0, 1.5, 0))
     return { player = lp, pos = lpos, eye = eye, vel = lvel, spd = lspd, hp = lhp, pitch = p_deg, yaw = y_deg }
 end
 local init_hud = function()
@@ -2012,7 +2013,8 @@ local main_tick = function()
     LAST_TICK = now
     S.peek_predicted = false
     do
-        local leye = try(client.eye_position)
+        local lex, ley, lez = try(client.eye_position)
+        local leye = (type(lex) == "number") and Vector3.new(lex, ley or 0, lez or 0) or nil
         if leye then
             local enemies = entity.get_enemies()
             for _, e in ipairs(enemies) do
