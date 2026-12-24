@@ -33,10 +33,12 @@ local S = {
     comp_recoil_pp = 0, comp_recoil_py = 0, comp_plist_p = 1, comp_plist_hb = "head",
     wallbang_scan_points = 5, wallbang_scan_radius = 0.8,
     nospread_srv = false,
-    fastrun = true, fastrun_speed = 75, fastrun_hold = 0.14, fastrun_stopping = false,
+    fastrun = true, fastrun_speed = 30, fastrun_hold = 0.14, fastrun_stopping = false,
     fastrun_orig = nil, fastrun_until = 0, cur_spd = 0,
     instant_fire = true, instant_min_p = 0.62, instant_ts = 0, instant_count = 0,
     wallbang_instant = true, wallbang_lethal_p = 0.45,
+    bt_auto = true, bt_window = 8, bt_min_gain = 1.15, bt_best_p = 0, bt_best_age = 0, bt_count = 0, rr = 0,
+    perf_on = true, perf_budget = 0.0025, perf_gov = 1, perf_cost = 0, perf_avg = 0,
     aa_on = true, aa_pitch_mode = "Auto", aa_yaw_mode = "Auto", aa_desync = 86,
     aa_lag = 12, aa_var = 35, aa_jitter = true, aa_def = true, aa_inv = false,
     anti_peek = true, anti_peek_angle_deg = 180, anti_peek_choke_boost = true,
@@ -106,6 +108,84 @@ local notify = function(a, b, c, d)
     if type(a) == "table" then t = a.Title x = a.Text dur = a.Duration snd = a.Sound end
     if notify_api then pcall(notify_api, t, x, dur, snd) return end
     if client and client.log then pcall(client.log, "[HvH] " .. tostring(t) .. ": " .. tostring(x)) end
+end
+local RAY_C, WB_C, MWT_C = {}, {}, {}
+local SP_C = { tick = -1, map = {} }
+local ray_key = function(a, b)
+    local ax, ay, az = math.floor(a.X / 2 + 0.5), math.floor(a.Y / 2 + 0.5), math.floor(a.Z / 2 + 0.5)
+    local bx, by, bz = math.floor(b.X / 2 + 0.5), math.floor(b.Y / 2 + 0.5), math.floor(b.Z / 2 + 0.5)
+    if ax > bx or (ax == bx and ay > by) or (ax == bx and ay == by and az > bz) then
+        return bx .. "," .. by .. "," .. bz .. "|" .. ax .. "," .. ay .. "," .. az
+    end
+    return ax .. "," .. ay .. "," .. az .. "|" .. bx .. "," .. by .. "," .. bz
+end
+local line_c = function(a, b, ttl)
+    local now = globals.curtime()
+    local k = ray_key(a, b)
+    local e0 = RAY_C[k]
+    if e0 and now - e0.ts < (ttl or 0.05) then e0.hits = (e0.hits or 0) + 1 return e0.f, e0.ent, e0.hp end
+    local f, ent, hp = trace.line(a, b)
+    RAY_C[k] = { f = f, ent = ent, hp = hp, ts = now }
+    return f, ent, hp
+end
+local ray_sweep = function()
+    local now = globals.curtime()
+    local n = 0
+    for k, v in pairs(RAY_C) do
+        if now - v.ts > 0.5 then RAY_C[k] = nil end
+        n = n + 1 if n >= 300 then break end
+    end
+    n = 0
+    for k, v in pairs(WB_C) do
+        if now - v.ts > 0.6 then WB_C[k] = nil end
+        n = n + 1 if n >= 200 then break end
+    end
+    n = 0
+    for k, v in pairs(MWT_C) do
+        if now - v.ts > 0.6 then MWT_C[k] = nil end
+        n = n + 1 if n >= 150 then break end
+    end
+end
+local PL_C, RG_C = {}, {}
+local plist_raw_set = plist and plist.set or function() end
+local plist_set = function(e, k, v)
+    local s = get_slot(e)
+    local m = PL_C[s] if not m then m = {} PL_C[s] = m end
+    local old = m[k]
+    if old ~= nil then
+        if type(v) == "table" and type(old) == "table" then
+            if #v == #old then
+                local same = true
+                for i = 1, #v do if v[i] ~= old[i] then same = false break end end
+                if same then return end
+            end
+        elseif old == v then return end
+    end
+    m[k] = v
+    plist_raw_set(e, k, v)
+end
+local rage_hc = function(hb, v)
+    local k = "hc" .. hb
+    if RG_C[k] == v then return end
+    RG_C[k] = v
+    try(rage.override_hitbox_hitchance, hb, v)
+end
+local rage_mind = function(hb, v)
+    local k = "md" .. hb
+    if RG_C[k] == v then return end
+    RG_C[k] = v
+    try(rage.override_hitbox_min_damage, hb, v)
+end
+local rage_safe = function(v)
+    if RG_C.sp == v then return end
+    RG_C.sp = v
+    try(rage.override_force_safe_point, v)
+end
+local EN_C, EN_TS = nil, -1
+local get_enemies_c = function()
+    local now = globals.curtime()
+    if not EN_C or now - EN_TS >= 0.02 then EN_C = entity.get_enemies() EN_TS = now end
+    return EN_C
 end
 local HB_RADIUS = { head = 1.05, chest = 1.55, pelvis = 1.7, right_arm = 0.95, left_arm = 0.95, right_leg = 1.0, left_leg = 1.0 }
 local HB_NUM = { head = 1, chest = 2, pelvis = 3 }
@@ -451,7 +531,25 @@ local trace_wallbang = function(eye, aim_pos, wep)
     end
     return { valid = false, dmg = 0, walls = walls, thickness = total_thick, materials = materials, clear = false }
 end
+local trace_wallbang_c = function(eye, aim_pos, wep)
+    local now = globals.curtime()
+    local k = math.floor(eye.X / 1.5 + 0.5) .. "," .. math.floor(eye.Y / 1.5 + 0.5) .. "," .. math.floor(eye.Z / 1.5 + 0.5)
+        .. "|" .. math.floor(aim_pos.X / 1.5 + 0.5) .. "," .. math.floor(aim_pos.Y / 1.5 + 0.5) .. "," .. math.floor(aim_pos.Z / 1.5 + 0.5)
+        .. "|" .. (wep and wep.id or "?")
+    local e0 = WB_C[k]
+    if e0 and now - e0.ts < 0.15 then return e0.r end
+    local r = trace_wallbang(eye, aim_pos, wep)
+    WB_C[k] = { r = r, ts = now }
+    return r
+end
 local compute_exact_spread = function(local_ctx, wep, dist)
+    local seed0 = try(weapon.get_seed) or 0
+    local tick0 = try(mod(globals, "tickcount")) or 0
+    local dk = math.floor((dist or 0) / 25)
+    if SP_C.tick ~= tick0 then SP_C.tick = tick0 SP_C.map = {} end
+    local ck = (wep and wep.id or "?") .. "|" .. seed0 .. "|" .. dk
+    local c0 = SP_C.map[ck]
+    if c0 then return c0 end
     local sp, inacc, total = wep_spread_ctx(wep)
     local d = math.max(dist or 0, 1)
     local strength = clamp(S.comp_strength, 10, 200) / 100
@@ -505,7 +603,9 @@ local compute_exact_spread = function(local_ctx, wep, dist)
     S.comp_last_p_head = p.head
     S.comp_last_p_body = math.max(p.chest, p.pelvis)
     S.comp_last_cone_ratio = (sig_rad > 0.000001) and (math.atan(HB_RADIUS.head / d) / sig_rad) or 99
-    return { sigma = sigma, p = p, total = total, dx = cdx, dy = cdy, ed = ed }
+    local r = { sigma = sigma, p = p, total = total, dx = cdx, dy = cdy, ed = ed }
+    SP_C.map[ck] = r
+    return r
 end
 local exact_hc_requirement = function(hb, base_hc, comp)
     local ceiling = math.floor(((comp and comp.p[hb]) or 1) * 100)
@@ -539,13 +639,13 @@ local plist_recompensate = function(enemy, eval, comp)
     end
     local hc_ceiling = math.floor(base_p * 100)
     local hc_final = clamp(math.min(S.cur_hc or S.base_hc, hc_ceiling), 5, 99)
-    try(rage.override_hitbox_hitchance, hb, hc_final)
+    rage_hc(hb, hc_final)
     local md = plist.get(enemy, "Override min damage")
     if type(md) == "number" then
         if base_p > 0.85 and eval.dmg and eval.dmg >= (eval.enemy_hp or 999) then
-            plist.set(enemy, "Override min damage", math.max(1, math.floor(md * 0.9)))
+            plist_set(enemy, "Override min damage", math.max(1, math.floor(md * 0.9)))
         elseif base_p < 0.4 then
-            plist.set(enemy, "Override min damage", math.max(1, math.floor(md * 1.15 + 1)))
+            plist_set(enemy, "Override min damage", math.max(1, math.floor(md * 1.15 + 1)))
         end
     end
     S.comp_plist_p = base_p
@@ -556,29 +656,30 @@ local instant_fire_apply = function(enemy, eval, comp, tdb)
     if not S.instant_fire or not eval or not comp or not comp.p then return false end
     if not tdb or tdb.misses >= S.baim_after then return false end
     local hb = eval.hitbox
+    local bt_p = S.bt_auto and (tdb.bt_p or 0) or 0
     local p = comp.p[hb] or 0
-    if p <= 0 then return false end
+    if p <= 0 and bt_p <= 0 then return false end
     local hp = eval.enemy_hp or 999
     local lethal = eval.dmg and eval.dmg >= hp
     local wall_ready = S.wallbang_instant and eval.wb and eval.valid_wb and eval.dmg and eval.dmg >= (eval.min_dmg or 1)
     local body_p = math.max(comp.p.chest or 0, comp.p.pelvis or 0)
-    local best_p = math.max(p, body_p)
+    local best_p = math.max(p, body_p, bt_p)
     local ready = best_p >= S.instant_min_p or wall_ready or (lethal and best_p >= S.wallbang_lethal_p)
     if not ready then return false end
     local hc_floor = (wall_ready or lethal) and 40 or 5
     local hc_exact = clamp(math.floor(best_p * 100), hc_floor, 99)
     local md_exact = math.max(1, math.min(eval.min_dmg or 1, eval.dmg or 1))
     for _, h in ipairs({ "head", "chest", "pelvis" }) do
-        try(rage.override_hitbox_hitchance, h, hc_exact)
+        rage_hc(h, hc_exact)
     end
-    plist.set(enemy, "Override min damage", md_exact)
+    plist_set(enemy, "Override min damage", md_exact)
     if lethal then
-        plist.set(enemy, "Override hitboxes", { hb })
-        plist.set(enemy, "High priority", true)
-        try(rage.override_force_safe_point, false)
+        plist_set(enemy, "Override hitboxes", { hb })
+        plist_set(enemy, "High priority", true)
+        rage_safe(false)
     end
     if wall_ready then
-        plist.set(enemy, "Override safe point", eval.dmg >= hp and "-" or plist.get(enemy, "Override safe point"))
+        plist_set(enemy, "Override safe point", eval.dmg >= hp and "-" or plist.get(enemy, "Override safe point"))
     end
     S.cur_hc = hc_exact
     S.cur_dmg = md_exact
@@ -620,6 +721,7 @@ local get_info_cached = function(slot, enemy)
             last_wb = false, last_wb_walls = 0, last_block = false, last_block_reason = "",
             last_mp_scale = 0.5, last_hc_boost = 0, last_revert_ts = 0,
             last_peek_state = "idle", last_peek_score = 0,
+            bt_p = 0, bt_age = 0, bt_active = false,
         } }
     end
     DB[slot].cache = cache
@@ -628,12 +730,38 @@ local get_info_cached = function(slot, enemy)
 end
 local is_enemy_dangerous = function(enemy, local_ctx)
     if not try(entity.is_alive, enemy) then return false, 0 end
+    local dg = DB[get_slot(enemy)]
+    if dg and dg.danger_ts and globals.curtime() - dg.danger_ts < 0.06 then
+        if dg.danger then return true, dg.danger end
+        return false, 99999
+    end
     local enemy_pos = try(entity.get_player_position, enemy) or Vector3.new()
     local eye = local_ctx.eye or (local_ctx.pos + Vector3.new(0, 1.5, 0))
     local head = hitbox_pos(enemy, "head") or (enemy_pos + Vector3.new(0, 1.5, 0))
-    local f = trace.line(eye, head)
+    local f = line_c(eye, head)
     if f and f >= 0.999 then return true, dist3(eye, head) end
     return false, 99999
+end
+local danger_tick = function(local_ctx)
+    local now = globals.curtime()
+    local eye = local_ctx.eye or (local_ctx.pos + Vector3.new(0, 1.5, 0))
+    for _, enemy in ipairs(get_enemies_c()) do
+        local slot = get_slot(enemy)
+        if try(entity.is_alive, enemy) then
+            local dg = DB[slot]
+            if not dg then get_info_cached(slot, enemy) dg = DB[slot] end
+            if dg then
+                local enemy_pos = try(entity.get_player_position, enemy) or Vector3.new()
+                local head = hitbox_pos(enemy, "head") or (enemy_pos + Vector3.new(0, 1.5, 0))
+                local f = line_c(eye, head)
+                dg.danger = (f and f >= 0.999) and dist3(eye, head) or nil
+                dg.danger_ts = now
+            end
+        else
+            local dg = DB[slot]
+            if dg then dg.danger = nil dg.danger_ts = now end
+        end
+    end
 end
 local peek_track_update = function(slot, enemy, local_ctx)
     local now = globals.curtime()
@@ -658,8 +786,8 @@ local peek_track_update = function(slot, enemy, local_ctx)
     local eye = local_ctx.eye or (local_ctx.pos + Vector3.new(0, 1.5, 0))
     local head = hitbox_pos(enemy, "head") or (enemy_pos + Vector3.new(0, 1.5, 0))
     local chest = hitbox_pos(enemy, "chest") or (enemy_pos + Vector3.new(0, 0.6, 0))
-    local f_head = trace.line(eye, head) or 1.0
-    local f_chest = trace.line(eye, chest) or 1.0
+    local f_head = line_c(eye, head) or 1.0
+    local f_chest = line_c(eye, chest) or 1.0
     local los_visible = (f_head >= 0.999) or (f_chest >= 0.999)
     table.insert(tr.los_history, { visible = los_visible, ts = now })
     while #tr.los_history > 6 do table.remove(tr.los_history, 1) end
@@ -687,8 +815,8 @@ local peek_track_update = function(slot, enemy, local_ctx)
         local time_since_invis = now - (tr.last_exposure or now)
         if time_since_invis < 0.6 and time_since_invis > 0.05 then
             local predict_pos = enemy_pos + enemy_vel * 0.4
-            local f_pred_head = trace.line(eye, predict_pos + Vector3.new(0, 1.5, 0))
-            local f_pred_chest = trace.line(eye, predict_pos + Vector3.new(0, 0.6, 0))
+            local f_pred_head = line_c(eye, predict_pos + Vector3.new(0, 1.5, 0))
+            local f_pred_chest = line_c(eye, predict_pos + Vector3.new(0, 0.6, 0))
             if (f_pred_head and f_pred_head >= 0.999) or (f_pred_chest and f_pred_chest >= 0.999) then
                 predict_peek = true
                 peeking = true
@@ -715,7 +843,7 @@ local peek_track_update = function(slot, enemy, local_ctx)
     return tr
 end
 local check_any_enemy_peeking = function(local_ctx)
-    local enemies = entity.get_enemies()
+    local enemies = get_enemies_c()
     local best, best_score = nil, 0
     local any_detected, detected_slot = false, nil
     for _, enemy in ipairs(enemies) do
@@ -776,7 +904,7 @@ end
 local compute_anti_aimbot_score = function(local_ctx)
     if not S.anti_aimbot then return 0 end
     local score = 0
-    local enemies = entity.get_enemies()
+    local enemies = get_enemies_c()
     local eye = local_ctx.eye or (local_ctx.pos + Vector3.new(0, 1.5, 0))
     for _, enemy in ipairs(enemies) do
         if try(entity.is_alive, enemy) then
@@ -793,7 +921,7 @@ local compute_anti_aimbot_score = function(local_ctx)
                 if aim_diff < 10 then score = score + 2.0 * weight
                 elseif aim_diff < 25 then score = score + 1.0 * weight
                 elseif aim_diff < 45 then score = score + 0.5 * weight end
-                local f = trace.line(enemy_eye, eye)
+                local f = line_c(enemy_eye, eye)
                 if f and f >= 0.999 then score = score + 1.5 * weight
                 else score = score + 0.3 * weight end
             end
@@ -806,13 +934,13 @@ local compute_freestanding_angle = function(enemy_pos, local_ctx, c)
     local to_e = enemy_pos - local_ctx.pos
     local yaw_to = math.deg(atan2(to_e.X, to_e.Z))
     local best_side, best_score, best_cover, best_sees = 0, 0, 0, false
+    local f_direct = line_c(eye, enemy_pos + Vector3.new(0, 1.2, 0))
+    local sees = f_direct and f_direct >= 0.999
     for _, side in ipairs({ -1, 1 }) do
         local rad = math.rad(yaw_to + side * 90)
         local probe = enemy_pos + Vector3.new(math.sin(rad) * 1.6, 1.2, math.cos(rad) * 1.6)
-        local f = trace.line(eye, probe)
+        local f = line_c(eye, probe)
         local cover = (f and f < 0.999) and 1 or 0
-        local f_direct = trace.line(eye, enemy_pos + Vector3.new(0, 1.2, 0))
-        local sees = f_direct and f_direct >= 0.999
         local score = cover * 2 + (sees and 0 or 1)
         if score > best_score then
             best_score = score
@@ -873,7 +1001,7 @@ local measure_wall_thickness = function(eye, target_pos)
             local seg_start = hit_pos
             local seg_dist = 0
             local probe2 = seg_start + dir * 0.5
-            while seg_dist < 200 do
+            while seg_dist < 14 do
                 local f2 = trace.line(seg_start, probe2)
                 if f2 and f2 >= 0.999 then break end
                 probe2 = probe2 + dir * 0.5
@@ -890,6 +1018,16 @@ local measure_wall_thickness = function(eye, target_pos)
     end
     local avg_thickness = walls > 0 and (total_thickness / walls) or 0
     return walls, avg_thickness
+end
+local measure_wall_thickness_c = function(eye, target_pos)
+    local now = globals.curtime()
+    local k = math.floor(eye.X / 1.5 + 0.5) .. "," .. math.floor(eye.Y / 1.5 + 0.5) .. "," .. math.floor(eye.Z / 1.5 + 0.5)
+        .. "|" .. math.floor(target_pos.X / 1.5 + 0.5) .. "," .. math.floor(target_pos.Y / 1.5 + 0.5) .. "," .. math.floor(target_pos.Z / 1.5 + 0.5)
+    local e0 = MWT_C[k]
+    if e0 and now - e0.ts < 0.15 then return e0.w, e0.t end
+    local w, t = measure_wall_thickness(eye, target_pos)
+    MWT_C[k] = { w = w, t = t, ts = now }
+    return w, t
 end
 local material_score_mult = function(materials)
     if not S.wallbang_mat_bonus then return 1.0 end
@@ -972,6 +1110,51 @@ local check_lag_backtrack = function(enemy, c)
     end
     return false
 end
+local auto_backtrack = function(enemy, c, local_ctx, comp)
+    if not S.bt_auto or not comp or not comp.p then return nil end
+    local slot = get_slot(enemy)
+    local hist = S.lag_comp_history[slot]
+    if not hist or #hist.samples < 2 then return nil end
+    local now = globals.curtime()
+    local eye = local_ctx.eye or (local_ctx.pos + Vector3.new(0, 1.5, 0))
+    local sig = comp.sigma or 0
+    local ed = comp.ed or 0
+    local sig_rad = math.rad(sig)
+    local win = clamp(S.bt_window or 8, 1, 16) * (S.tick_interval or 0.015)
+    local cur_p = math.max(comp.p.head or 0, comp.p.chest or 0)
+    local best_p, best_age = 0, 0
+    for i = #hist.samples, 1, -1 do
+        local smp = hist.samples[i]
+        local age = now - smp.ts
+        if age <= win and age > 0.016 then
+            local d = math.max(dist3(eye, smp.pos), 1)
+            local p_hb = 0
+            for hb, r in pairs(HB_RADIUS) do
+                if hb == "head" or hb == "chest" then
+                    local R_ang = math.atan(r / d)
+                    local p
+                    if sig_rad <= 0.000001 then
+                        p = (ed < R_ang) and 1 or 0
+                    else
+                        local eff = math.max(R_ang - ed, 0)
+                        p = (eff <= 0) and 0 or (1 - math.exp(-(eff * eff) / (2 * sig_rad * sig_rad)))
+                        if ed <= sig_rad * 0.05 then p = 1 - math.exp(-(R_ang * R_ang) / (2 * sig_rad * sig_rad)) end
+                    end
+                    if hb == "head" then p = p * 1.35 end
+                    if p > p_hb then p_hb = p end
+                end
+            end
+            if p_hb > best_p then best_p = p_hb best_age = age end
+        end
+    end
+    if best_p > 0.995 then best_p = 0.995 end
+    S.bt_best_p = best_p
+    S.bt_best_age = best_age
+    if best_p <= 0 then return nil end
+    local gain = (cur_p > 0.001) and (best_p / cur_p) or 99
+    if best_p < (S.instant_min_p or 0.62) and gain < (S.bt_min_gain or 1.15) then return nil end
+    return { p = best_p, age = best_age, gain = gain }
+end
 local handle_revert_guard = function(e)
     if not S.revert_guard then return end
     local now = globals.curtime()
@@ -983,7 +1166,8 @@ local handle_revert_guard = function(e)
     c.tdb.last_hc_boost = clamp(boost + 8, 0, 30)
     c.tdb.last_revert_ts = now
 end
-local eval_target_hitboxes = function(enemy, c, local_ctx, wep, lag_boost)
+local eval_target_hitboxes = function(enemy, c, local_ctx, wep, lag_boost, primary)
+    if primary == nil then primary = true end
     if not c.pos then return nil end
     local eye = local_ctx.eye or (local_ctx.pos + Vector3.new(0, 1.5, 0))
     local d = dist3(eye, c.pos)
@@ -1008,16 +1192,16 @@ local eval_target_hitboxes = function(enemy, c, local_ctx, wep, lag_boost)
             local wall_thickness = 0
             local wall_count = walls
             local engine = nil
-            if wb and S.wallbang_smart_score then
+            if wb and S.wallbang_smart_score and primary then
                 local hb_world = hitbox_pos(enemy, hb) or c.pos
-                wall_count, wall_thickness = measure_wall_thickness(eye, hb_world)
-                engine = trace_wallbang(eye, hb_world, wep)
+                wall_count, wall_thickness = measure_wall_thickness_c(eye, hb_world)
+                engine = trace_wallbang_c(eye, hb_world, wep)
                 if engine and engine.valid then
                     dmg = math.max(dmg, engine.dmg)
                     wall_count = engine.walls
                     wall_thickness = engine.thickness
                 end
-                local npts = math.floor(S.wallbang_scan_points or 1)
+                local npts = clamp(math.floor((S.wallbang_scan_points or 1) * (S.perf_gov or 1)), 1, S.wallbang_scan_points or 5)
                 if npts > 1 and dmg < (c.hp or 100) then
                     local rad = S.wallbang_scan_radius or 0.8
                     local golden = 2.399963229728653
@@ -1025,7 +1209,7 @@ local eval_target_hitboxes = function(enemy, c, local_ctx, wep, lag_boost)
                         local a = si * golden
                         local rr = rad * math.sqrt(si / npts)
                         local cand = hb_world + Vector3.new(math.cos(a) * rr, math.sin(a * 0.7) * rr * 0.6, math.sin(a) * rr)
-                        local e2 = trace_wallbang(eye, cand, wep)
+                        local e2 = trace_wallbang_c(eye, cand, wep)
                         if e2 and e2.valid and e2.dmg > dmg then
                             engine = e2
                             dmg = e2.dmg
@@ -1072,18 +1256,19 @@ local eval_target_hitboxes = function(enemy, c, local_ctx, wep, lag_boost)
                     valid_wb = valid_wb, min_dmg = dynamic_min_dmg, p = p,
                     wall_thickness = wall_thickness,
                     engine = engine, enemy_hp = enemy_hp,
-                    lag_comp_boosted = lag_boost or false }
+                    lag_comp_boosted = lag_boost or false, comp = comp }
             end
         end
     end
     return best
 end
-local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
+local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost, primary)
+    if primary == nil then primary = true end
     local c = get_info_cached(slot, enemy)
     local tdb = DB[slot].tdb
     record_lag_history(enemy, c)
     local lag_boost = check_lag_backtrack(enemy, c)
-    plist.set(enemy, "Force body yaw", true)
+    plist_set(enemy, "Force body yaw", true)
     local chosen_yaw, chosen_mode, chosen_score, chosen_reason = 0, S.res_mode, 0, "default"
     if S.res_mode == "Auto" then
         local danger, edist = is_enemy_dangerous(enemy, local_ctx)
@@ -1171,10 +1356,10 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
         chosen_reason = "brute_stage"
     end
     chosen_yaw = clamp(chosen_yaw, -86, 86)
-    plist.set(enemy, "Override yaw offset", chosen_yaw)
+    plist_set(enemy, "Override yaw offset", chosen_yaw)
     if c.info and c.info.pitch then
-        plist.set(enemy, "Force pitch", true)
-        plist.set(enemy, "Force pitch value", clamp(c.info.pitch, -89, 89))
+        plist_set(enemy, "Force pitch", true)
+        plist_set(enemy, "Force pitch value", clamp(c.info.pitch, -89, 89))
     end
     if S.auto_baim and tdb.misses >= S.baim_after then
         local base_baim = 0
@@ -1183,12 +1368,12 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
         elseif tdb.misses >= 2 then base_baim = 0.5
         else base_baim = 0.3 end
         if math.random() < base_baim then
-            plist.set(enemy, "Override prefer body aim", "Force")
+            plist_set(enemy, "Override prefer body aim", "Force")
         else
-            plist.set(enemy, "Override prefer body aim", "-")
+            plist_set(enemy, "Override prefer body aim", "-")
         end
     else
-        plist.set(enemy, "Override prefer body aim", "-")
+        plist_set(enemy, "Override prefer body aim", "-")
     end
     if S.auto_safe then
         if tdb.misses >= 2 or c.hp < 50 then
@@ -1197,16 +1382,22 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
             elseif tdb.misses >= 2 then safe_chance = 0.6
             else safe_chance = 0.3 end
             if math.random() < safe_chance then
-                plist.set(enemy, "Override safe point", "Force")
+                plist_set(enemy, "Override safe point", "Force")
             else
-                plist.set(enemy, "Override safe point", "-")
+                plist_set(enemy, "Override safe point", "-")
             end
         else
-            plist.set(enemy, "Override safe point", "-")
+            plist_set(enemy, "Override safe point", "-")
         end
     end
-    local eval = eval_target_hitboxes(enemy, c, local_ctx, wep, lag_boost)
-    local comp = compute_exact_spread(local_ctx, wep, eval and eval.dist or nil)
+    local eval = eval_target_hitboxes(enemy, c, local_ctx, wep, lag_boost, primary)
+    local comp = (eval and eval.comp) or compute_exact_spread(local_ctx, wep, eval and eval.dist or nil)
+    local bt = auto_backtrack(enemy, c, local_ctx, comp)
+    tdb.bt_p = bt and bt.p or 0
+    tdb.bt_age = bt and bt.age or 0
+    if bt and not tdb.bt_active then S.bt_count = S.bt_count + 1 end
+    tdb.bt_active = bt and true or false
+    if bt then lag_boost = true end
     if eval then
         tdb.last_dist = eval.dist
         tdb.last_dmg = eval.dmg
@@ -1223,8 +1414,8 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
             S.wb_last_materials = eval.engine.materials or {}
         end
         if S.auto_dmg and eval.min_dmg then
-            plist.set(enemy, "Override min damage", eval.min_dmg)
-            try(rage.override_hitbox_min_damage, eval.hitbox, eval.min_dmg)
+            plist_set(enemy, "Override min damage", eval.min_dmg)
+            rage_mind(eval.hitbox, eval.min_dmg)
             S.cur_dmg = eval.min_dmg
         end
         if S.auto_hc then
@@ -1232,6 +1423,10 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
             if eval.hc_needed and eval.hc_needed > hc_apply then hc_apply = eval.hc_needed end
             if eval.wb and eval.valid_wb then hc_apply = hc_apply * 0.85 end
             if tdb.last_hc_boost then hc_apply = hc_apply + tdb.last_hc_boost end
+            if bt then
+                local bt_hc = clamp(math.floor((bt.p or 0) * 100), 5, 99)
+                if bt_hc < hc_apply then hc_apply = bt_hc end
+            end
             if S.exploit_no_recoil then
                 local r = try(weapon.get_recoil) or {}
                 local angle_var = r.angle_variance or 0
@@ -1245,17 +1440,17 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
             end
             hc_apply = clamp(exact_hc_requirement(eval.hitbox, hc_apply, comp), 5, 99)
             for _, hb in ipairs({ "head", "chest", "pelvis" }) do
-                try(rage.override_hitbox_hitchance, hb, hc_apply)
+                rage_hc(hb, hc_apply)
             end
             S.cur_hc = hc_apply
         end
         if S.auto_hitbox then
             if eval.hitbox == "head" then
-                plist.set(enemy, "Override hitboxes", { "head" })
+                plist_set(enemy, "Override hitboxes", { "head" })
             elseif eval.hitbox == "chest" then
-                plist.set(enemy, "Override hitboxes", { "head", "chest" })
+                plist_set(enemy, "Override hitboxes", { "head", "chest" })
             else
-                plist.set(enemy, "Override hitboxes", { "head", "chest", "pelvis" })
+                plist_set(enemy, "Override hitboxes", { "head", "chest", "pelvis" })
             end
         end
         if S.auto_multipoint then
@@ -1273,23 +1468,23 @@ local resolve_one_target = function(enemy, slot, local_ctx, wep, priority_boost)
             end
         end
         if S.wallbang and eval.wb and eval.valid_wb then
-            try(rage.override_force_safe_point, false)
+            rage_safe(false)
             if eval.dmg >= (c.hp or 100) then
-                plist.set(enemy, "Override safe point", "-")
+                plist_set(enemy, "Override safe point", "-")
             end
         end
         plist_recompensate(enemy, eval, comp)
         instant_fire_apply(enemy, eval, comp, tdb)
     end
     if c.hp and c.hp <= 25 then
-        plist.set(enemy, "High priority", true)
+        plist_set(enemy, "High priority", true)
     else
-        plist.set(enemy, "High priority", false)
+        plist_set(enemy, "High priority", false)
     end
     tdb.last_yaw = chosen_yaw
     tdb.last_mode = chosen_mode
     tdb.last_reason = chosen_reason
-    tdb.last_score = chosen_score + (priority_boost or 0)
+    tdb.last_score = chosen_score + (priority_boost or 0) + (bt and 20 or 0)
     if S.instant_ts and globals.curtime() - S.instant_ts < 0.2 then tdb.last_score = tdb.last_score + 25 end
     S.cur_mode = chosen_mode
     S.cur_angle = chosen_yaw
@@ -1337,9 +1532,15 @@ local fastrun_tick = function(local_ctx)
     end
 end
 local resolver_tick = function()
-    if not S.res_on then plist.reset_all() return end
     local local_ctx = get_local_ctx()
-    local enemies = entity.get_enemies()
+    danger_tick(local_ctx)
+    if not S.res_on then
+        plist.reset_all()
+        for k in pairs(PL_C) do PL_C[k] = nil end
+        for k in pairs(RG_C) do RG_C[k] = nil end
+        return
+    end
+    local enemies = get_enemies_c()
     local wep = get_wep()
     if S.native_sync then
         try(mod(rage, "set_resolver_enabled"), true)
@@ -1354,20 +1555,12 @@ local resolver_tick = function()
     end
     if S.anti_peek then check_any_enemy_peeking(local_ctx) end
     if S.anti_aimbot then S.anti_aimbot_score = compute_anti_aimbot_score(local_ctx) end
-    if S.lag_comp then
-        for _, enemy in ipairs(enemies) do
-            if try(entity.is_alive, enemy) then
-                local slot = get_slot(enemy)
-                local c = get_info_cached(slot, enemy)
-                record_lag_history(enemy, c)
-            end
-        end
-    end
     local candidates = {}
     for _, enemy in ipairs(enemies) do
         if try(entity.is_alive, enemy) then
             local slot = get_slot(enemy)
             local c = get_info_cached(slot, enemy)
+            if S.lag_comp then record_lag_history(enemy, c) end
             local d = dist3(local_ctx.pos, c.pos)
             local hp_bonus = (c.hp or 100) < 40 and 100 or 0
             local peek_bonus = (S.anti_peek_state == "detected" and S.anti_peek_enemy_slot == slot) and 200 or 0
@@ -1384,8 +1577,13 @@ local resolver_tick = function()
         for i = 1, max_t do
             local c = candidates[i]
             local boost = (i - 1) * -30
-            resolve_one_target(c.enemy, c.slot, local_ctx, wep, boost)
+            if i == 1 or not S.perf_on or max_t <= 2 then
+                resolve_one_target(c.enemy, c.slot, local_ctx, wep, boost, i == 1)
+            elseif (S.rr % (max_t - 1)) + 2 == i then
+                resolve_one_target(c.enemy, c.slot, local_ctx, wep, boost, false)
+            end
         end
+        S.rr = (S.rr or 0) + 1
         S.cur_multi_count = max_t
     else
         S.cur_multi_count = 0
@@ -1401,8 +1599,10 @@ local resolver_tick = function()
             H[slot] = nil
             PEEK_TRACK[slot] = nil
             S.lag_comp_history[slot] = nil
+            PL_C[slot] = nil
         elseif not targeted_slots[slot] then
             if not DB[slot] then get_info_cached(slot, enemy) end
+            PL_C[slot] = nil
             try(mod(plist, "reset"), enemy)
         end
     end
@@ -1475,15 +1675,15 @@ local exploit_tick = function()
         end
     end
     if S.exploit_silent_aim then
-        local enemies = entity.get_enemies()
+        local enemies = get_enemies_c()
         for _, enemy in ipairs(enemies) do
             if try(entity.is_alive, enemy) then
                 local enemy_pos = try(entity.get_player_position, enemy)
                 if enemy_pos then
                     local to_local = local_ctx.pos - enemy_pos
                     local yaw = math.deg(atan2(to_local.X, to_local.Z))
-                    plist.set(enemy, "Force body yaw value", yaw)
-                    plist.set(enemy, "Override yaw offset", 0)
+                    plist_set(enemy, "Force body yaw value", yaw)
+                    plist_set(enemy, "Override yaw offset", 0)
                     S.exploit_silent_target = get_slot(enemy)
                 end
             end
@@ -1599,7 +1799,7 @@ local anti_aim_tick = function()
         local peeker_slot = S.anti_peek_enemy_slot
         local peeker_enemy = nil
         if peeker_slot then
-            for _, e in ipairs(entity.get_enemies()) do
+            for _, e in ipairs(get_enemies_c()) do
                 if get_slot(e) == peeker_slot and try(entity.is_alive, e) then
                     peeker_enemy = e
                     break
@@ -1643,7 +1843,7 @@ local anti_aim_tick = function()
     else
         local danger_now = false
         do
-            local enemies = entity.get_enemies()
+            local enemies = get_enemies_c()
             for _, e in ipairs(enemies) do
                 local danger = is_enemy_dangerous(e, local_ctx)
                 if danger then danger_now = true break end
@@ -1666,7 +1866,7 @@ local anti_aim_tick = function()
         end
     end
     if S.aa_def then
-        local enemies = entity.get_enemies()
+        local enemies = get_enemies_c()
         local in_danger, closest_e, closest_d = false, nil, 99999
         for _, e in ipairs(enemies) do
             local danger, d = is_enemy_dangerous(e, local_ctx)
@@ -1823,6 +2023,8 @@ local setup_events = function()
     client.set_event_callback("shutdown", function()
         try(mod(aa, "reset"))
         try(mod(plist, "reset_all"))
+        for k in pairs(PL_C) do PL_C[k] = nil end
+        for k in pairs(RG_C) do RG_C[k] = nil end
         try(mod(rage, "reset"))
         try(mod(clantag, "reset"))
         try(mod(sounds, "reset_hitsound"))
@@ -1945,7 +2147,6 @@ local build_ui = function()
     local tag_text = misc_sec:new_textbox("Tag Text", "text", S.tag_text, function(v) S.tag_text = v end)
     local tag_anim = misc_sec:new_combobox("Animation", { "Static", "Marquee", "Typewriter" }, S.tag_anim, function(v) S.tag_anim = v end)
     local tag_speed = misc_sec:new_slider("Tag Speed", 100, 1000, S.tag_speed, 0, "ms", function(v) S.tag_speed = v end)
-    local tag_speed = misc_sec:new_slider("Max char Speed", 10, 100, S.fastrun_speed, 0, "studs/s", function(v) S.fastrun_speed = v end)
     local aud_on = aud_sec:new_toggle("Enable Audio", S.aud_on, function(v) S.aud_on = v end)
     local aud_hs = aud_sec:new_combobox("Hitsound", { "skeet", "neverlose", "bell", "bubble", "fatality" }, S.aud_hs, function(v)
         S.aud_hs = v
@@ -2097,19 +2298,20 @@ local main_tick = function()
     local now = globals.curtime()
     if now - LAST_TICK < S.tick_interval then return end
     LAST_TICK = now
+    local rt0 = globals.realtime and globals.realtime() or now
     S.peek_predicted = false
     do
         local lex, ley, lez = try(client.eye_position)
         local leye = (type(lex) == "number") and Vector3.new(lex, ley or 0, lez or 0) or nil
         if leye then
-            local enemies = entity.get_enemies()
+            local enemies = get_enemies_c()
             for _, e in ipairs(enemies) do
                 if try(entity.is_alive, e) then
                     local fut = try(mod(movement, "predict_position"), e, 12)
                     if fut then
                         local cur = try(entity.get_player_position, e)
-                        local f_frac = try(trace.line, leye, fut)
-                        local c_frac = cur and try(trace.line, leye, cur)
+                        local f_frac = try(line_c, leye, fut)
+                        local c_frac = cur and try(line_c, leye, cur)
                         if (f_frac or 0) >= 0.999 and (c_frac or 1) < 0.999 then
                             S.peek_predicted = true
                             break
@@ -2123,6 +2325,14 @@ local main_tick = function()
     resolver_tick()
     anti_aim_tick()
     weapon_tick()
+    ray_sweep()
+    if S.perf_on then
+        local rt1 = globals.realtime and globals.realtime() or globals.curtime()
+        S.perf_cost = rt1 - rt0
+        S.perf_avg = (S.perf_avg or 0) * 0.9 + S.perf_cost * 0.1
+        if S.perf_avg > S.perf_budget then S.perf_gov = math.max(0.4, S.perf_gov - 0.05)
+        elseif S.perf_avg < S.perf_budget * 0.5 then S.perf_gov = math.min(1, S.perf_gov + 0.02) end
+    end
 end
 local paint_tick = function(dt)
     init_hud()
@@ -2182,19 +2392,20 @@ local paint_tick = function(dt)
     elseif S.anti_peek_state == "counter" then
         peeker_str = "COUNTERING"
     end
-    set_hud(7, string.format("PEEK %s | AIMBOT %.1f | MP %.2f | MIN %.0f",
-        peeker_str, S.anti_aimbot_score or 0, S.cur_mp_scale or 0.5, S.cur_dmg or 0), 0, 255, 160)
+    set_hud(7, string.format("PEEK %s | AIMBOT %.1f | MP %.2f | MIN %.0f | BT %.0f%%@%.0fms",
+        peeker_str, S.anti_aimbot_score or 0, S.cur_mp_scale or 0.5, S.cur_dmg or 0,
+        (S.bt_best_p or 0) * 100, (S.bt_best_age or 0) * 1000), 0, 255, 160)
     set_hud(8, string.format("MULTI %d/%d | LAGCOMP %s | REVGUARD %s | BHOP %s",
         S.cur_multi_count or 1, S.multi_target_max or 1,
         S.lag_comp and "ON" or "OFF",
         S.revert_guard and "ON" or "OFF",
         S.exploit_bhop and (is_touch_input() and "TOUCH" or "KB") or "OFF"), 200, 150, 255)
-    set_hud(9, string.format("EXP NR=%.2f NS=%.2f SILENT=%s FREECAM=%s AUTOSCOPE=%s AUTORELOAD=%s",
+    set_hud(9, string.format("EXP NR=%.2f NS=%.2f SILENT=%s FREECAM=%s AUTOSCOPE=%s AUTORELOAD=%s GOV %.0f%%",
         S.exploit_no_recoil_k, S.exploit_no_spread_k,
         S.exploit_silent_aim and "Y" or "N",
         S.exploit_freecam and "Y" or "N",
         S.exploit_auto_scope and "Y" or "N",
-        S.exploit_auto_reload and "Y" or "N"), 255, 200, 120)
+        S.exploit_auto_reload and "Y" or "N", (S.perf_gov or 1) * 100), 255, 200, 120)
 end
 local ERR_SHOWN = false
 client.set_event_callback("paint", function(dt)
@@ -2222,10 +2433,12 @@ end
 update_tag()
 try(mod(sounds, "override_hitsound"), S.aud_hs, 1.0, S.aud_pitch / 100)
 try(mod(sounds, "override_killsound"), S.aud_ks, 1.0, 1.0)
-notify({ Title = "HvH Auto v14 Loaded", Text = "Fastrun + move-aware spread comp + instant fire/wallbang + engine recoil comp", Duration = 3, Sound = true })
+notify({ Title = "HvH Auto v16 Loaded", Text = "Perf governor + raycast cache + deduped plist/AA overrides + full auto backtrack hit prediction", Duration = 3, Sound = true })
 HVENV = { S = S, recoil_advance = recoil_advance, recoil_reset = recoil_reset,
     compute_exact_spread = compute_exact_spread, trace_wallbang = trace_wallbang,
     plist_recompensate = plist_recompensate, spread_seed = spread_seed,
     calc_spread_offset = calc_spread_offset, MAT_PEN = MAT_PEN, MAT_MAXT = MAT_MAXT,
-    instant_fire_apply = instant_fire_apply, fastrun_tick = fastrun_tick, fastrun_stop = fastrun_stop }
-pcall(function() client.log("[HvH] v14 Loaded. Fastrun + movement-aware spread compensation + instant fire/wallbang + ported engine spread/recoil math.") end)
+    instant_fire_apply = instant_fire_apply, fastrun_tick = fastrun_tick, fastrun_stop = fastrun_stop,
+    auto_backtrack = auto_backtrack, trace_wallbang_c = trace_wallbang_c,
+    measure_wall_thickness_c = measure_wall_thickness_c, plist_set = plist_set }
+pcall(function() client.log("[HvH] v16 Loaded. Perf governor + cached raycasts + dedupe overrides + auto backtrack hit prediction.") end)
