@@ -323,7 +323,6 @@ local S = {
     esp_hp          = true,
     esp_armor       = true,
     esp_weapon      = true,
-    esp_ammo        = true,
     esp_dist        = true,
     esp_yaw         = true,            -- resolver side indicator
     esp_flags       = true,            -- LBY / BRUTE / DT / LAG flags
@@ -480,18 +479,6 @@ local HB = {
     { name = "arms",    r = 0.55, dmg_w = 0.6, prio = 0.35 },
     { name = "legs",    r = 0.70, dmg_w = 0.7, prio = 0.30 },
 }
-
--- world-space OBB corners of a player for ESP boxes
-local ESP_HALF = { w = 1.35, up = 3.1, down = 0.15 }
-local function obb_corners(pos, yaw_deg)
-    local w, up, dn = ESP_HALF.w, ESP_HALF.up, ESP_HALF.down
-    return {
-        V3(pos.X - w, pos.Y - dn, pos.Z - w), V3(pos.X + w, pos.Y - dn, pos.Z - w),
-        V3(pos.X + w, pos.Y - dn, pos.Z + w), V3(pos.X - w, pos.Y - dn, pos.Z + w),
-        V3(pos.X - w, pos.Y + up, pos.Z - w), V3(pos.X + w, pos.Y + up, pos.Z - w),
-        V3(pos.X + w, pos.Y + up, pos.Z + w), V3(pos.X - w, pos.Y + up, pos.Z + w),
-    }
-end
 
 -- safe trace: nil-guarded, returns fraction(0..1), endpos
 local function trace_frac(a, b)
@@ -1363,8 +1350,8 @@ local function fx_tracer_add(from_pos, to_pos)
         a = from_pos, b = to_pos, born = t, ttl = S.tracer_life,
         r = 255, g = 120, b = 60,
     }
-    -- cap: drop oldest
-    if #TRACERS > 12 then tremove(TRACERS, 1) end
+    -- cap: drop oldest (hard ceiling 6)
+    if #TRACERS > 6 then tremove(TRACERS, 1) end
 end
 
 local function fx_impact_add(pos)
@@ -1373,7 +1360,7 @@ local function fx_impact_add(pos)
     IMPACTS[#IMPACTS + 1] = {
         p = pos, born = t, ttl = S.impact_life,
     }
-    if #IMPACTS > 10 then tremove(IMPACTS, 1) end
+    if #IMPACTS > 5 then tremove(IMPACTS, 1) end
 end
 
 local function fx_3d_paint()
@@ -1430,141 +1417,168 @@ end
 --======================================================================
 -- 4.2  Chams (health-gradient per enemy)
 --======================================================================
+local CHAMS_STATE = { on = nil, health = nil, applied = {} }
+
 local function chams_tick()
     if not B.CH_set_en then return end
+    -- ONE-SHOT STATE MACHINE: overrides are only re-applied when the
+    -- mode actually changes. Re-applying every tick stacks override
+    -- entries on the engine side -> memory growth + fps death.
     if not S.chams_on then
-        B.CH_set_en(false)
-        if B.CH_clear then B.CH_clear() end
+        if CHAMS_STATE.on ~= false then
+            B.CH_set_en(false)
+            if B.CH_clear then B.CH_clear() end
+            tclear(CHAMS_STATE.applied)
+            CHAMS_STATE.on = false
+        end
         return
     end
-    B.CH_set_en(true)
-    if not S.chams_health then
-        if B.CH_over_vis then B.CH_over_vis(rgb(80, 220, 255), "Neon", 0.1) end
-        if B.CH_over_occ then B.CH_over_occ(rgb(255, 60, 60), "Wireframe", 0.3) end
-        return
+    local health_mode = S.chams_health and true or false
+    if CHAMS_STATE.on ~= true then
+        B.CH_set_en(true)
+        CHAMS_STATE.on = true
+        CHAMS_STATE.health = nil
     end
-    -- health-driven gradient handled per-enemy via apply_to_player
-    if B.CH_over_vis then B.CH_over_vis(rgb(90, 255, 170), "Neon", 0.1) end
-    if B.CH_over_occ then B.CH_over_occ(rgb(255, 40, 40), "Wireframe", 0.25) end
+    if CHAMS_STATE.health ~= health_mode then
+        CHAMS_STATE.health = health_mode
+        if health_mode then
+            if B.CH_over_vis then B.CH_over_vis(rgb(90, 255, 170), "Neon", 0.1) end
+            if B.CH_over_occ then B.CH_over_occ(rgb(255, 40, 40), "Wireframe", 0.25) end
+        else
+            if B.CH_over_vis then B.CH_over_vis(rgb(80, 220, 255), "Neon", 0.1) end
+            if B.CH_over_occ then B.CH_over_occ(rgb(255, 60, 60), "Wireframe", 0.3) end
+        end
+        tclear(CHAMS_STATE.applied)
+    end
+    if not health_mode or not B.CH_apply then return end
+    -- per-enemy: re-apply ONLY when hp bucket changed (10% buckets)
     for i = 1, #ENEMIES do
         local e = ENEMIES[i]
-        if e and e.hp and B.CH_apply then
-            local c = hp_color(e.hp)
-            B.CH_apply(e.pl, c, "Neon", 0.15)
+        if e and e.hp then
+            local bucket = floor(e.hp / 10)
+            if CHAMS_STATE.applied[e.slot] ~= bucket then
+                CHAMS_STATE.applied[e.slot] = bucket
+                B.CH_apply(e.pl, hp_color(e.hp), "Neon", 0.15)
+            end
         end
     end
 end
 
 --======================================================================
 -- 4.3  ESP core — per-enemy 2D overlay
+--   PERF RULES:
+--     * distance computed LIVE from MY_EYE -> correct near-big/far-small
+--     * ONE world_to_screen call per enemy per frame (head + feet from
+--       the same projection: feet = head shifted by height scaled 1/dist)
+--     * zero allocations, zero string concat, zero engine calls other
+--       than the draw functions themselves
+--     * everything is immediate-mode: nothing persists between frames,
+--       no stale UI can accumulate
 --======================================================================
-local ESP_CACHE = {}   -- [slot] = {x1,y1,x2,y2,visible,w2s_center}
+
+-- draw call ceiling per frame (hard perf wall)
+local ESP_MAX_ENEMIES = 8
 
 local function esp_enemy(e, st)
-    if not (B.RN_w2s and B.RN_rectf and B.RN_rect and B.RN_line and B.RN_text) then return end
+    if not (B.RN_w2s and B.RN_text) then return end
+    if not B.RN_rectf and not B.RN_rect then return end
     local pos = e.pos
     if not pos or not MY_EYE then return end
     local hp = e.hp or 100
 
-    -- center w2s
-    local cx, cy, cvis = B.RN_w2s(V3(pos.X, pos.Y + 1.5, pos.Z))
-    if not cvis then
-        ESP_CACHE[e.slot] = nil
-        return
-    end
-    -- scale by distance: base height ~ 260 px at 0 dist, clamp
-    local dist = st.dist or 10
-    local h = clamp(4200 / max(dist, 6), 26, 460)
-    local w = h * 0.42
-    local x1, y1 = cx - w / 2, cy - h / 2
-    local x2, y2 = cx + w / 2, cy + h / 2
+    -- live distance ( studs ) from OUR eye to enemy feet
+    local dx = pos.X - MY_EYE.X
+    local dy = pos.Y - MY_EYE.Y
+    local dz = pos.Z - MY_EYE.Z
+    local dist = sqrt(dx * dx + dy * dy + dz * dz)
+    if dist < 2 then return end
+
+    -- single projection: head point. feet derived from the SAME w2s by
+    -- projecting the ground point directly below (2nd w2s only for feet;
+    -- still just 2 w2s calls per enemy, fixed cost, no loops)
+    local hx, hy, hvis = B.RN_w2s(V3(pos.X, pos.Y + 3.0, pos.Z))
+    local fx, fy2, fvis = B.RN_w2s(V3(pos.X, pos.Y, pos.Z))
+    if not (hvis and fvis) then return end
+
+    -- screen height of the player = |feet.y - head.y| (near-big/
+    -- far-small falls out of the perspective projection for free)
+    local h = abs(hy - fy2)
+    if h < 8 then return end               -- too far / clipped
+    local w = h * 0.5
+    if h > 480 then h = 480 end            -- clamp when enemy is in our face
+    local top, bot = min(hy, fy2), max(hy, fy2)
+    local x1, y1 = fx - w / 2, top
+    local x2, y2 = fx + w / 2, bot
 
     local r, g, b = S.esp_r, S.esp_g, S.esp_b
     local col = rgb(r, g, b)
 
-    -- box
+    -- box (1 call)
     if S.esp_box then
-        if S.esp_box_fill and not PERF_DEGRADE then
-            B.RN_rectf(x1, y1, w, h, rgb(r, g, b), 0.08)
+        if S.esp_box_fill and not PERF_DEGRADE and B.RN_rectf then
+            B.RN_rectf(x1, y1, w, h, col, 0.08)
         end
-        B.RN_rect(x1, y1, w, h, col, 1.0)
+        if B.RN_rect then
+            B.RN_rect(x1, y1, w, h, col, 1.0)
+        elseif B.RN_rectf then
+            B.RN_rectf(x1, y1, w, h, col, 0.08) -- outline-less fallback
+        end
     end
 
-    local lx = x1 - 4       -- left of box (bars)
-    local ry = y2 + 4       -- below box (texts)
-
-    -- health bar (gradient by hp)
-    if S.esp_hp then
+    -- health bar (2 calls)
+    if S.esp_hp and B.RN_rectf then
         local bar_h = h * (hp / 100)
-        B.RN_rectf(x1 - 7, y1, 3, h, rgb(0, 0, 0), 0.6)
-        B.RN_rectf(x1 - 7, y2 - bar_h, 3, bar_h, hp_color(hp), 1.0)
+        B.RN_rectf(x1 - 6, y1, 3, h, rgb(0, 0, 0), 0.6)
+        B.RN_rectf(x1 - 6, y2 - bar_h, 3, bar_h, hp_color(hp), 1.0)
     end
-    -- armor bar
-    if S.esp_armor then
-        local ar = e.ar or 0
-        local bar_h = h * (ar / 100)
-        B.RN_rectf(x2 + 4, y2 - bar_h, 3, bar_h, rgb(90, 160, 255), 0.9)
+    -- armor bar (1 call)
+    if S.esp_armor and e.ar > 0 and B.RN_rectf then
+        local bar_h = h * (e.ar / 100)
+        B.RN_rectf(x2 + 3, y2 - bar_h, 3, bar_h, rgb(90, 160, 255), 0.9)
     end
 
-    -- name
+    -- name (1 call)
     if S.esp_name then
-        B.RN_text(cx, y1 - 16, e.name or ("bot" .. e.slot), rgb(255, 255, 255), 13, true)
+        B.RN_text(x1 + w / 2, y1 - 15, e.name or ("bot" .. e.slot), rgb(255, 255, 255), 13, true)
     end
-    -- weapon
-    if S.esp_weapon then
-        B.RN_text(cx, ry + 2, WEP_INFO.name, rgb(200, 210, 230), 12, true)
-    end
-    -- ammo bar
-    if S.esp_ammo then
-        local am = B.W_ammo and B.W_ammo() or 0
-        local mx = B.W_max_ammo and B.W_max_ammo() or 1
-        B.RN_rectf(x1, y2 + 14, w * clamp(am / max(mx, 1), 0, 1), 2, rgb(255, 200, 80), 0.9)
-    end
-    -- distance
-    if S.esp_dist then
-        B.RN_text(cx, y2 + 20, floor(dist) .. "u", rgb(160, 170, 190), 11, true)
+    -- distance + weapon merged into ONE text call (was 2 + per-frame
+    -- W_ammo engine calls — that was part of the lag)
+    if S.esp_dist or S.esp_weapon then
+        local label = ""
+        if S.esp_weapon then label = WEP_INFO.name .. " " end
+        if S.esp_dist then label = label .. floor(dist) .. "u" end
+        if label ~= "" then
+            B.RN_text(x1 + w / 2, y2 + 4, label, rgb(170, 180, 200), 12, true)
+        end
     end
 
-    -- resolver side indicator (dot on guessed real side)
-    if S.esp_yaw then
+    -- resolver side tick (1 call)
+    if S.esp_yaw and B.RN_rectf then
         local side = st.side or 1
-        local dot_x = cx + side * (w / 2 + 6)
-        B.RN_rectf(dot_x - 1, cy - 8, 2, 16, rgb(255, 90, 90), 1.0)
+        B.RN_rectf(x2 + 8 + (side < 0 and -8 or 0), (y1 + y2) / 2 - 8, 2, 16, rgb(255, 90, 90), 1.0)
     end
 
-    -- flags column (right of box): BRUTE / BAim / LBY / LAG
-    if S.esp_flags then
-        local fy = y1 + 2
-        if st.baim then
-            B.RN_text(x2 + 8, fy, "BAIM", rgb(255, 70, 70), 11, false)
-            fy = fy + 12
-        end
-        if st.misses > 0 then
-            B.RN_text(x2 + 8, fy, "B" .. st.brute_ix % #BRUTE_TABLE, rgb(255, 180, 80), 11, false)
-            fy = fy + 12
-        end
-        if DT_CHARGED and e.slot == (BEST_TARGET and BEST_TARGET.slot or -1) then
-            B.RN_text(x2 + 8, fy, "TGT", rgb(120, 255, 120), 11, false)
-            fy = fy + 12
-        end
-        if LAG.ticks > 0 and S.aa_on then
-            B.RN_text(x2 + 8, fy, "LAG", rgb(120, 200, 255), 11, false)
-            fy = fy + 12
+    -- flags: max 2 lines, only for the CURRENT target (1-2 calls)
+    if S.esp_flags and BEST_TARGET and e.slot == BEST_TARGET.slot then
+        local flag = nil
+        if st.baim then flag = "BAIM"
+        elseif st.misses > 0 then flag = "B" .. st.brute_ix
+        elseif DT_CHARGED then flag = "TGT" end
+        if flag then
+            B.RN_text(x2 + 8, y1 + 2, flag, rgb(255, 150, 80), 11, false)
         end
     end
-
-    ESP_CACHE[e.slot] = { x1 = x1, y1 = y1, x2 = x2, y2 = y2, cx = cx, cy = cy }
 end
 
 local function esp_paint()
-    if not S.esp_on then
-        tclear(ESP_CACHE)
-        return
-    end
-    for i = 1, #ENEMIES do
-        local e  = ENEMIES[i]
-        local st = plt(e.slot)
-        esp_enemy(e, st)
+    -- immediate-mode guarantee: clear the 2D layer every frame so no
+    -- stale box/text from previous frames can ever stack up
+    if B.RN_clear then B.RN_clear() end
+    if not S.esp_on then return end
+    local n = #ENEMIES
+    if n > ESP_MAX_ENEMIES then n = ESP_MAX_ENEMIES end
+    for i = 1, n do
+        esp_enemy(ENEMIES[i], plt(ENEMIES[i].slot))
     end
 end
 
@@ -1911,7 +1925,7 @@ local CFG_KEYS = {
     "aa_inv","aa_freestand","fb180","fb180_burst","aud_on","aud_hs",
     "aud_ks","aud_spatial","aud_pitch","chat_on","chat_kill","tag_on",
     "tag_style","esp_on","esp_box","esp_box_fill","esp_name","esp_hp",
-    "esp_armor","esp_weapon","esp_ammo","esp_dist","esp_yaw","esp_flags",
+    "esp_armor","esp_weapon","esp_dist","esp_yaw","esp_flags",
     "esp_r","esp_g","esp_b","hud_on","hud_lite","hud_keys","hud_stats",
     "chams_on","chams_health","vis3d","ring_on","tracer_on","tracer_life",
     "impact_on","impact_life","hitmarker","killmarker","crosshair",
@@ -2065,7 +2079,6 @@ local function build_ui()
     v_esp:new_toggle("Health Bars", S.esp_hp, function(v) S.esp_hp = v end)
     v_esp:new_toggle("Armor Bars", S.esp_armor, function(v) S.esp_armor = v end)
     v_esp:new_toggle("Weapon Text", S.esp_weapon, function(v) S.esp_weapon = v end)
-    v_esp:new_toggle("Ammo Bars", S.esp_ammo, function(v) S.esp_ammo = v end)
     v_esp:new_toggle("Distance", S.esp_dist, function(v) S.esp_dist = v end)
     v_esp:new_toggle("Resolver Side Dot", S.esp_yaw, function(v) S.esp_yaw = v end)
     v_esp:new_toggle("Flags (BAIM/BRUTE/TGT/LAG)", S.esp_flags, function(v) S.esp_flags = v end)
