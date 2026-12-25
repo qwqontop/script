@@ -991,20 +991,42 @@ local function rebuild_enemies()
     if not B.E_get_enemies then return end
     local list = B.E_get_enemies()
     if not list then return end
+    local n = 0
     for i = 1, #list do
         local pl = list[i]
-        if pl and B.E_is_alive(pl) then
-            local slot = B.E_get_slot and B.E_get_slot(pl) or i
-            local info = B.E_get_info and B.E_get_info(pl)
-        ENEMIES[i] = {
-                pl   = pl,
-                slot = slot,
-                pos  = vec3_pack(B.E_get_pos and B.E_get_pos(pl) or nil),
-                hp   = B.E_get_hp and B.E_get_hp(pl) or 100,
-                ar   = B.E_get_armor and B.E_get_armor(pl) or 0,
-                spd  = B.E_get_speed and B.E_get_speed(pl) or 0,
-                name = (info and info.name) or ("bot" .. slot),
-            }
+        if pl ~= nil then
+            -- VALIDITY GATE: players can disconnect/respawn mid-frame; a
+            -- stale reference throws INSIDE the engine resolver (af:
+            -- "index nil with 'slot'"). pcall here is per-enemy per
+            -- REBUILD (every 2 ticks) — bounded, cheap, and on failure
+            -- the enemy is dropped from the snapshot entirely.
+            local ok, alive = pcall(B.E_is_alive, pl)
+            if ok and alive == true then
+                local ok2, slot = pcall(B.E_get_slot, pl)
+                if not ok2 then slot = nil end
+                if slot == nil and B.E_get_slot then slot = i end
+                if slot ~= nil then
+                    local ok3, pos = pcall(B.E_get_pos, pl)
+                    if not ok3 then pos = nil end
+                    local ok4, hp = pcall(B.E_get_hp, pl)
+                    if not ok4 then hp = 100 end
+                    local ok5, ar = pcall(B.E_get_armor, pl)
+                    if not ok5 then ar = 0 end
+                    local ok6, info = pcall(B.E_get_info, pl)
+                    if not ok6 then info = nil end
+                    n = n + 1
+                    ENEMIES[n] = {
+                        pl    = pl,
+                        slot  = slot,
+                        valid = true,
+                        pos   = vec3_pack(pos),
+                        hp    = hp or 100,
+                        ar    = ar or 0,
+                        spd   = 0,
+                        name  = (info and info.name) or ("bot" .. slot),
+                    }
+                end
+            end
         end
     end
 end
@@ -1028,11 +1050,13 @@ local function rage_sweep()
     local best = nil
     for i = 1, #ENEMIES do
         local e  = ENEMIES[i]
-        local st = plt(e.slot)
-        resolver_resolve(e.pl)     -- maintain resolver state each sweep
-        local cand = scan_enemy(e.pl, st)
-        if cand and (not best or cand.score > best.score) then
-            best = cand
+        if e.valid then
+            local st = plt(e.slot)
+            resolver_resolve(e.pl)     -- maintain resolver state each sweep
+            local cand = scan_enemy(e.pl, st)
+            if cand and (not best or cand.score > best.score) then
+                best = cand
+            end
         end
     end
     BEST_TARGET = best
@@ -1049,9 +1073,10 @@ local function rage_sweep()
             B.R_override_hc(best.hitbox, clamp(best.hc, 30, 99))
         end
         local st = plt(best.slot)
-        if B.P_set then
-            B.P_set(st.slot, "force_baim", (S.force_hs and false) or st.baim or (not best.vis and true) or false)
-            B.P_set(st.slot, "safe_point", S.auto_safe and (best.dmg > 90 or st.safe) or false)
+        if B.P_set and st.slot then
+            -- DOCUMENTED KEYS (luapi §4 plist): snake_case keys are invalid
+            B.P_set(st.slot, "Force body aim", ((S.force_hs and false) or st.baim or (not best.vis and true) or false))
+            B.P_set(st.slot, "Override safe point", (S.auto_safe and (best.dmg > 90 or st.safe) or false))
         end
     else
         if B.R_override_en then B.R_override_en(false) end
@@ -1070,7 +1095,8 @@ local function manage_dt()
     if S.peek_pred_fire and t.vis then
         local e = nil
         for i = 1, #ENEMIES do
-            if ENEMIES[i].slot == t.slot then e = ENEMIES[i] break end
+            local en = ENEMIES[i]
+            if en.valid and en.slot == t.slot then e = en break end
         end
         if e and B.M_predict and e.pos then
             local future = vec3_pack(B.M_predict(e.pl, 4))
@@ -1470,7 +1496,7 @@ local function chams_tick()
     -- per-enemy: re-apply ONLY when hp bucket changed (10% buckets)
     for i = 1, #ENEMIES do
         local e = ENEMIES[i]
-        if e and e.hp then
+        if e.valid and e.hp and e.slot then
             local bucket = floor(e.hp / 10)
             if CHAMS_STATE.applied[e.slot] ~= bucket then
                 CHAMS_STATE.applied[e.slot] = bucket
@@ -1594,7 +1620,12 @@ local function esp_paint()
     local n = #ENEMIES
     if n > ESP_MAX_ENEMIES then n = ESP_MAX_ENEMIES end
     for i = 1, n do
-        esp_enemy(ENEMIES[i], plt(ENEMIES[i].slot))
+        local e = ENEMIES[i]
+        -- valid gate: stale refs (player left between rebuilds) must never
+        -- reach engine calls; also require a live position
+        if e.valid and e.pos then
+            esp_enemy(e, plt(e.slot))
+        end
     end
 end
 
@@ -1900,7 +1931,7 @@ local function keybinds_setup()
         local st = BEST_TARGET and plt(BEST_TARGET.slot)
         if st then
             st.baim = not st.baim
-            if B.P_set then B.P_set(st.slot, "force_baim", st.baim) end
+            if B.P_set and st.slot then B.P_set(st.slot, "Force body aim", st.baim) end
             if notify then notify("APEX", "force BAim " .. (st.baim and "ON" or "OFF"), 1.5, false) end
         end
     end)
@@ -1908,7 +1939,7 @@ local function keybinds_setup()
         local st = BEST_TARGET and plt(BEST_TARGET.slot)
         if st then
             st.safe = not st.safe
-            if B.P_set then B.P_set(st.slot, "safe_point", st.safe) end
+            if B.P_set and st.slot then B.P_set(st.slot, "Override safe point", st.safe) end
             if notify then notify("APEX", "safe point " .. (st.safe and "ON" or "OFF"), 1.5, false) end
         end
     end)
@@ -2170,14 +2201,14 @@ local function build_ui()
         local st = BEST_TARGET and plt(BEST_TARGET.slot)
         if st then
             st.baim = not st.baim
-            if B.P_set then B.P_set(st.slot, "force_baim", st.baim) end
+            if B.P_set and st.slot then B.P_set(st.slot, "Force body aim", st.baim) end
         end
     end)
     p_force:new_button("Force Safe Point (N)", function()
         local st = BEST_TARGET and plt(BEST_TARGET.slot)
         if st then
             st.safe = not st.safe
-            if B.P_set then B.P_set(st.slot, "safe_point", st.safe) end
+            if B.P_set and st.slot then B.P_set(st.slot, "Override safe point", st.safe) end
         end
     end)
     p_force:new_button("Reset On Target", function()
