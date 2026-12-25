@@ -481,10 +481,26 @@ local HB = {
 }
 
 -- safe trace: nil-guarded, returns fraction(0..1), endpos
+-- VECTOR PACK: engine functions return Vector3 tables OR unpacked
+-- (x, y, z) triples depending on build — normalize once at the source
+-- so downstream math never indexes a number.
+local function vec3_pack(v, b, c)
+    if type(v) == "table" and v.X ~= nil then return v end
+    if type(v) == "number" then return V3(v, b or 0, c or 0) end
+    return nil
+end
+
+-- safe trace: nil-guarded.
+-- API DOC (luapi §4): trace.line(from, to) -> (fraction, hit_ent?,
+-- hit_pos, normal). 2nd return is the hit ENTITY (a number!), 3rd is
+-- the position — using the wrong one caused 'index number with X'.
 local function trace_frac(a, b)
     if not B.T_line or not a or not b then return 1.0 end
-    local frac, hitpos = B.T_line(a, b)
-    return frac or 1.0, hitpos
+    if type(a) ~= "table" or type(b) ~= "table" then return 1.0 end
+    local frac, hit_ent, hit_pos = B.T_line(a, b)
+    frac = frac or 1.0
+    if hit_pos ~= nil and type(hit_pos) ~= "table" then hit_pos = nil end
+    return frac, hit_pos
 end
 
 -- point visibility (1 ray, no allocation)
@@ -731,7 +747,7 @@ end
 
 -- freestanding resolver: point real angle away from cover
 local function resolver_freestand(pl)
-    local pos = B.E_get_pos and B.E_get_pos(pl)
+    local pos = vec3_pack(B.E_get_pos and B.E_get_pos(pl))
     if not (pos and MY_EYE) then return 180 end
     local st = plt(B.E_get_slot and B.E_get_slot(pl) or 1)
     local a  = freestand_angle(pos, MY_EYE)
@@ -858,7 +874,7 @@ local hb_wall_mult
 local function scan_enemy(pl, st)
     if not (B.E_get_pos and B.E_is_alive) then return nil end
     if not B.E_is_alive(pl) then return nil end
-    local pos = B.E_get_pos(pl)
+    local pos = vec3_pack(B.E_get_pos(pl))
     if not pos or not MY_EYE then return nil end
     local dx = pos.X - MY_EYE.X
     local dy = pos.Y - MY_EYE.Y
@@ -983,7 +999,7 @@ local function rebuild_enemies()
         ENEMIES[i] = {
                 pl   = pl,
                 slot = slot,
-                pos  = B.E_get_pos and B.E_get_pos(pl) or nil,
+                pos  = vec3_pack(B.E_get_pos and B.E_get_pos(pl) or nil),
                 hp   = B.E_get_hp and B.E_get_hp(pl) or 100,
                 ar   = B.E_get_armor and B.E_get_armor(pl) or 0,
                 spd  = B.E_get_speed and B.E_get_speed(pl) or 0,
@@ -1057,7 +1073,7 @@ local function manage_dt()
             if ENEMIES[i].slot == t.slot then e = ENEMIES[i] break end
         end
         if e and B.M_predict and e.pos then
-            local future = B.M_predict(e.pl, 4)
+            local future = vec3_pack(B.M_predict(e.pl, 4))
             if future then
                 local pt = V3(future.X, future.Y + 1.5, future.Z)
                 if can_see(MY_EYE, pt) and t.hc >= S.base_hc - 10 then
@@ -2215,12 +2231,17 @@ local function main_tick()
     S.tick_count = S.tick_count + 1
     rng_reseed((B.W_seed and B.W_seed() or 7) + S.tick_count)
 
-    -- refresh local eye/pos every tick (cheap)
-    MY_EYE = B.C_eye_pos and B.C_eye_pos() or MY_EYE
+    -- refresh local eye/pos every tick (cheap); vec3_pack handles both
+    -- Vector3-table and unpacked (x,y,z) engine return signatures
+    if B.C_eye_pos then
+        local packed = vec3_pack(B.C_eye_pos())
+        if packed then MY_EYE = packed end
+    end
     local lp = B.E_get_local and B.E_get_local()
     if lp then
         S.my_slot = B.E_get_slot and B.E_get_slot(lp) or S.my_slot
-        MY_POS = B.E_get_pos and B.E_get_pos(lp) or MY_POS
+        local packed = vec3_pack(B.E_get_pos and B.E_get_pos(lp))
+        if packed then MY_POS = packed end
     end
     MY_PITCH, MY_YAW = 0, 0
     if B.C_get_pitch_yaw then
