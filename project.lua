@@ -118,6 +118,10 @@ B.R_set_res_mode = bind_fn(rage, "set_resolver_mode")
 B.R_set_res_miss = bind_fn(rage, "set_resolver_miss_limit")
 B.R_set_res_baim = bind_fn(rage, "set_resolver_baim_after_misses")
 B.R_override_target = bind_fn(rage, "override_target_selection")
+B.R_override_min_dmg = bind_fn(rage, "override_min_damage")
+B.R_override_hc_glb = bind_fn(rage, "override_hitchance")
+B.R_override_hbs = bind_fn(rage, "override_hitboxes")
+B.R_override_hb_dmg = bind_fn(rage, "override_hitbox_min_damage")
 B.R_is_dt_charged = bind_fn(rage, "is_double_tap_charged")
 B.R_shift_ticks = bind_fn(rage, "shift_ticks")
 B.R_reset = bind_fn(rage, "reset")
@@ -472,10 +476,12 @@ local function recoil_for(weapon_name)
 end
 
 -- DECOMPILED-DERIVED OBB hitbox radii (studs): multipoint scan + p_cone
+-- canonical engine hitbox names (luapi §4/§5): pelvis, NOT stomach
+local HB_NAMES = { "head", "chest", "pelvis", "arms", "legs" }
 local HB = {
     { name = "head",    r = 0.42, dmg_w = 4.0, prio = 1.00 },
     { name = "chest",   r = 0.85, dmg_w = 1.0, prio = 0.72 },
-    { name = "stomach", r = 0.80, dmg_w = 1.0, prio = 0.68 },
+    { name = "pelvis",  r = 0.80, dmg_w = 1.0, prio = 0.68 },
     { name = "arms",    r = 0.55, dmg_w = 0.6, prio = 0.35 },
     { name = "legs",    r = 0.70, dmg_w = 0.7, prio = 0.30 },
 }
@@ -901,7 +907,7 @@ local function scan_enemy(pl, st)
             local yoff = 0
             if hb.name == "head" then yoff = 2.9
             elseif hb.name == "chest" then yoff = 1.9
-            elseif hb.name == "stomach" then yoff = 1.3
+            elseif hb.name == "pelvis" then yoff = 1.3
             elseif hb.name == "arms" then yoff = 1.8
             elseif hb.name == "legs" then yoff = 0.5 end
             local base_pt = V3(pos.X, pos.Y + yoff, pos.Z)
@@ -926,6 +932,14 @@ local function scan_enemy(pl, st)
                         -- recoil counter-angle bonus (compensated aims shoot truer)
                         local rec_bonus = 1 + (SNAPSHOT.recoil * 0.02) * (S.spread_comp and 1 or 0)
                         local score = dmg * hb.dmg_w * p * (hc / 100) * hb.prio * rec_bonus
+                        -- peek prediction: reward enemies walking into
+                        -- open lines (their next position is visible)
+                        if S.peek_pred_fire and B.M_predict then
+                            local fut = vec3_pack(B.M_predict(pl, 4))
+                            if fut and can_see(MY_EYE, V3(fut.X, fut.Y + 1.5, fut.Z)) then
+                                score = score * 1.15
+                            end
+                        end
                         if not best or score > best.score then
                             best = {
                                 pl      = pl,
@@ -1067,10 +1081,18 @@ local function rage_sweep()
         S.cur_hc     = best.hc
         S.cur_angle  = plt(best.slot).last_yaw
         S.cur_mode   = S.res_mode
-        -- apply overrides (the ONLY sanctioned network path)
+        -- apply overrides (the ONLY sanctioned network path).
+        -- CRITICAL: requirement values use BASE settings, never the
+        -- live computed value (self-referential ratchet = never fires).
         if B.R_override_en then B.R_override_en(true) end
+        if B.R_override_hc_glb then B.R_override_hc_glb(S.base_hc) end
+        if B.R_override_min_dmg then B.R_override_min_dmg(S.base_min_dmg) end
+        if B.R_override_hbs then B.R_override_hbs(HB_NAMES) end
         if B.R_override_hc and (S.auto_hitbox or S.auto_hc) then
-            B.R_override_hc(best.hitbox, clamp(best.hc, 30, 99))
+            B.R_override_hc(best.hitbox, S.base_hc)
+        end
+        if B.R_override_hb_dmg then
+            B.R_override_hb_dmg(best.hitbox, S.base_min_dmg)
         end
         local st = plt(best.slot)
         if B.P_set and st.slot then
@@ -1078,41 +1100,26 @@ local function rage_sweep()
             B.P_set(st.slot, "Force body aim", ((S.force_hs and false) or st.baim or (not best.vis and true) or false))
             B.P_set(st.slot, "Override safe point", (S.auto_safe and (best.dmg > 90 or st.safe) or false))
         end
-    else
-        if B.R_override_en then B.R_override_en(false) end
     end
+    -- engine idles safely with overrides left armed; toggling them off
+    -- every other tick fought the engine's own fire logic
 end
 
 --======================================================================
 -- 2.6  DT / HS charge management + peek-prediction early fire
 --======================================================================
+local DT = { last_recharge = 0 }
 local function manage_dt()
     DT_CHARGED = B.R_is_dt_charged and B.R_is_dt_charged() or false
+    if DT_CHARGED then return end          -- ready: nothing to do
     if not BEST_TARGET then return end
-    if not DT_CHARGED then return end
-    local t = BEST_TARGET
-    -- predictive peek fire: enemy moving toward open line -> pre-fire
-    if S.peek_pred_fire and t.vis then
-        local e = nil
-        for i = 1, #ENEMIES do
-            local en = ENEMIES[i]
-            if en.valid and en.slot == t.slot then e = en break end
-        end
-        if e and B.M_predict and e.pos then
-            local future = vec3_pack(B.M_predict(e.pl, 4))
-            if future then
-                local pt = V3(future.X, future.Y + 1.5, future.Z)
-                if can_see(MY_EYE, pt) and t.hc >= S.base_hc - 10 then
-                    if B.R_shift_ticks then B.R_shift_ticks(9, true) end
-                    return
-                end
-            end
-        end
-    end
-    -- default DT release when point is clean
-    if t.vis and t.hc >= S.base_hc and t.dmg >= S.base_min_dmg then
-        if B.R_shift_ticks then B.R_shift_ticks(9, true) end
-    end
+    local t = B.G_curtime and B.G_curtime() or 0
+    if t - DT.last_recharge < 1.0 then return end
+    DT.last_recharge = t
+    -- recharge: engine semantics are shift_ticks(charge) to rebuild the
+    -- double-tap buffer after a shot. Calling it while charged (the old
+    -- bug) permanently choked ticks and suppressed firing entirely.
+    if B.R_shift_ticks then B.R_shift_ticks(9, true) end
 end
 
 print("[APEX v8] ragebot module ready")
@@ -1459,7 +1466,7 @@ end
 --======================================================================
 -- 4.2  Chams (health-gradient per enemy)
 --======================================================================
-local CHAMS_STATE = { on = nil, health = nil, applied = {} }
+local CHAMS_STATE = { on = nil, health = nil, applied = {}, broken = false }
 
 local function chams_tick()
     if not B.CH_set_en then return end
@@ -1492,15 +1499,29 @@ local function chams_tick()
         end
         tclear(CHAMS_STATE.applied)
     end
-    if not health_mode or not B.CH_apply then return end
-    -- per-enemy: re-apply ONLY when hp bucket changed (10% buckets)
+    if not health_mode or not B.CH_apply or CHAMS_STATE.broken then return end
+    -- per-enemy: re-apply ONLY when hp bucket changed (10% buckets).
+    -- API (luapi §14): apply_to_player(entity, visConfig TABLE, occConfig)
+    --   config keys: Color / Material / Transparency. Positional args are
+    --   INVALID — passing (player, Color3, "Neon", 0.15) makes the engine
+    --   read visConfig.Color off a Color3 -> "Color is not a valid member".
     for i = 1, #ENEMIES do
         local e = ENEMIES[i]
         if e.valid and e.hp and e.slot then
             local bucket = floor(e.hp / 10)
             if CHAMS_STATE.applied[e.slot] ~= bucket then
-                CHAMS_STATE.applied[e.slot] = bucket
-                B.CH_apply(e.pl, hp_color(e.hp), "Neon", 0.15)
+                local ok = pcall(B.CH_apply, e.pl, {
+                    Color = hp_color(e.hp), Material = "Neon", Transparency = 0.15,
+                })
+                if ok then
+                    CHAMS_STATE.applied[e.slot] = bucket
+                else
+                    -- engine build rejects per-player configs: stop
+                    -- retrying (log-spam guard) and keep global overrides
+                    CHAMS_STATE.broken = true
+                    tclear(CHAMS_STATE.applied)
+                    if B.C_log then B.C_log("[APEX v8] per-player chams unsupported on this build; keeping global chams") end
+                end
             end
         end
     end
