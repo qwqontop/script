@@ -3,7 +3,7 @@
 
     Pure API consumer. No third-party UI or visuals, no runtime patching, no
     remote calls. Every call below is documented in luapi-4.md; UI is native
-    menu.* / render.*.
+    menu.* only (no visual render pass).
 
     ========================================================================
     DECOMPILED ENGINE CHAIN (PS_all + RS_SPg_all) AND ITS INVERSE
@@ -153,20 +153,39 @@ local function col3(r, g, b)
     return Color3.new(clamp(r, 0, 255) / 255, clamp(g, 0, 255) / 255, clamp(b, 0, 255) / 255)
 end
 
-local function cget(h, r, g, b)
-    local c = gv(h, nil)
-    if typeof(c) == "Color3" then return c end
-    return col3(r, g, b)
+-- Normalize APIs that may return a Vector3 or three numeric coordinates (x, y, z)
+local function asVec3(v)
+    if type(v) ~= "userdata" and type(v) ~= "table" then return nil end
+    local ok, x, y, z = pcall(function() return v.X, v.Y, v.Z end)
+    if ok and type(x) == "number" and type(y) == "number" and type(z) == "number" then
+        return v
+    end
+    if type(v) == "table" and type(v[1]) == "number" and type(v[2]) == "number" and type(v[3]) == "number" then
+        local ok2, vec = pcall(Vector3.new, v[1], v[2], v[3])
+        if ok2 then return vec end
+    end
+    return nil
+end
+
+local function localEye()
+    local a, b, c = client.eye_position()
+    if type(a) == "number" and type(b) == "number" and type(c) == "number" then
+        return Vector3.new(a, b, c)
+    end
+    return asVec3(a)
+        or asVec3(entity.get_player_hitbox_position(entity.get_local_player(), "head"))
 end
 
 local function mag3(v)
-    if not v then return 0 end
-    return math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
+    local vv = asVec3(v)
+    if not vv then return 0 end
+    return math.sqrt(vv.X * vv.X + vv.Y * vv.Y + vv.Z * vv.Z)
 end
 
 local function dist3(a, b)
-    if not a or not b then return 0 end
-    local dx, dy, dz = b.X - a.X, b.Y - a.Y, b.Z - a.Z
+    local va, vb = asVec3(a), asVec3(b)
+    if not va or not vb then return 0 end
+    local dx, dy, dz = vb.X - va.X, vb.Y - va.Y, vb.Z - va.Z
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
@@ -410,6 +429,8 @@ end
 -- INVERSE FIXED POINT: solve aim angles that neutralize seed-driven spread.
 -- Returns best (yaw, pitch, residualRad, hitOffsetStuds, seedUsed, iterations)
 local function inverseSpread(origin, target, shot, salt, inacc, spread, maxIter)
+    origin, target = asVec3(origin), asVec3(target)
+    if not origin or not target then return nil end
     local tx, ty, tz = target.X - origin.X, target.Y - origin.Y, target.Z - origin.Z
     local dist = math.sqrt(tx * tx + ty * ty + tz * tz)
     if dist < 0.001 then return nil end
@@ -453,6 +474,8 @@ end
 -- Bounded quantized seed-hunt around the fixed point: tests +/- steps of the
 -- SpreadSeed yaw/pitch quantization lattices to find the lowest-residual angle.
 local function huntSeedAngle(origin, target, shot, salt, inacc, spread, yaw0, pitch0, radius)
+    origin, target = asVec3(origin), asVec3(target)
+    if not origin or not target then return nil end
     local tx, ty, tz = target.X - origin.X, target.Y - origin.Y, target.Z - origin.Z
     local dist = math.sqrt(tx * tx + ty * ty + tz * tz)
     if dist < 0.001 then return nil end
@@ -573,7 +596,6 @@ end
 local T_RAGE = menu.new_tab("dylan.cc | RAGE")
 local T_AA   = menu.new_tab("dylan.cc | AA")
 local T_RES  = menu.new_tab("dylan.cc | RESOLVER")
-local T_VIS  = menu.new_tab("dylan.cc | VISUALS")
 local T_AUD  = menu.new_tab("dylan.cc | AUDIO")
 local T_MISC = menu.new_tab("dylan.cc | MISC")
 
@@ -583,9 +605,6 @@ local S_AA_MAIN   = T_AA:new_section("Defensive Angles", "Left")
 local S_AA_PEEK   = T_AA:new_section("Anti-Peek & Desync", "Right")
 local S_RES_MAIN  = T_RES:new_section("Automatic Resolver", "Left")
 local S_RES_TEAM  = T_RES:new_section("Player Overrides", "Right")
-local S_ESP       = T_VIS:new_section("Player ESP", "Left")
-local S_CHAMS     = T_VIS:new_section("Chams", "Right")
-local S_EFFECT    = T_VIS:new_section("Effects & HUD", "Right")
 local S_AUDIO     = T_AUD:new_section("Sounds", "Left")
 local S_MISC      = T_MISC:new_section("Identity & Chat", "Left")
 local S_CFG       = T_MISC:new_section("Config", "Right")
@@ -675,41 +694,6 @@ end)
 C.res_forcekey  = S_RES_TEAM:new_keybind("Force Yaw Override", "Hold")
 C.res_forceval  = S_RES_TEAM:new_slider("Forced Yaw Offset", -86, 86, 58, 0, "\176")
 C.res_info      = S_RES_TEAM:new_label("plist drives authoritative angles")
-
--- ESP
-C.esp_enable    = S_ESP:new_toggle("Player ESP", true)
-C.esp_box       = S_ESP:new_toggle("Box", true)
-C.esp_fill      = S_ESP:new_toggle("Box Fill", true)
-C.esp_name      = S_ESP:new_toggle("Name", true)
-C.esp_health    = S_ESP:new_toggle("Health Bar", true)
-C.esp_armor     = S_ESP:new_toggle("Armor Bar", true)
-C.esp_weapon    = S_ESP:new_toggle("Weapon", true)
-C.esp_dist      = S_ESP:new_toggle("Distance", true)
-C.esp_skel      = S_ESP:new_toggle("Skeleton", true)
-C.esp_oov       = S_ESP:new_toggle("Off-Screen Arrows", true)
-C.esp_maxdist   = S_ESP:new_slider("Max Distance", 50, 2000, 500, 0, "s")
-C.esp_col_enemy = S_ESP:new_colorpicker("Enemy Color", col3(235, 65, 75))
-C.esp_col_vis   = S_ESP:new_colorpicker("Visible Color", col3(70, 235, 210))
-C.esp_col_fill  = S_ESP:new_colorpicker("Fill Color", col3(20, 24, 34))
-
--- Chams
-C.chams_enable  = S_CHAMS:new_toggle("Chams", true)
-C.chams_vis     = S_CHAMS:new_combobox("Visible Material", chams.get_materials(), "Neon")
-C.chams_occ     = S_CHAMS:new_combobox("Occluded Material", chams.get_materials(), "Wireframe")
-C.chams_vis_col = S_CHAMS:new_colorpicker("Visible Color", col3(90, 230, 255))
-C.chams_occ_col = S_CHAMS:new_colorpicker("Occluded Color", col3(255, 60, 70))
-C.chams_target  = S_CHAMS:new_toggle("Highlight Active Target", true)
-
--- Effects
-C.fx_tracer     = S_EFFECT:new_toggle("Shot Tracer", true)
-C.fx_impact     = S_EFFECT:new_toggle("Impact Marker", true)
-C.fx_hitmarker  = S_EFFECT:new_toggle("Hitmarker", true)
-C.fx_hitlog     = S_EFFECT:new_toggle("Hit Log", true)
-C.fx_watermark  = S_EFFECT:new_toggle("Watermark", true)
-C.fx_indicator  = S_EFFECT:new_toggle("Indicators", true)
-C.fx_target3d   = S_EFFECT:new_toggle("3D Target Box", true)
-C.fx_gatehud    = S_EFFECT:new_toggle("Ballistics Debug HUD", true)
-C.fx_lifetime   = S_EFFECT:new_slider("Effect Lifetime", 0.1, 2.0, 0.45, 2, "s")
 
 -- Sounds
 local soundNames = sounds.get_hitsound_names()
@@ -825,7 +809,7 @@ if gv(C.cfg_auto, true) then pcall(loadConfig) end
 -- 4. Runtime state
 --====================================================================
 local FX = {
-    shots = {}, impacts = {}, hitLines = {}, shotMeta = {},
+    shotMeta = {},
     hits = 0, shotsFired = 0, kills = 0,
     gate = { lethal = false, zero = false, wall = false, open = false },
     best = nil, waitTicks = 0, residual = 0, predDmg = 0,
@@ -890,16 +874,18 @@ end
 -- 5. AUTOMATIC RESOLVER + JOINT WALL/PENETRATION ANALYSIS
 --====================================================================
 local function rotateYawPoint(pt, center, delta)
+    pt, center = asVec3(pt), asVec3(center)
+    if not pt or not center then return nil end
     local c, s = math.cos(delta), math.sin(delta)
     local dx, dz = pt.X - center.X, pt.Z - center.Z
     return Vector3.new(center.X + dx * c - dz * s, pt.Y, center.Z + dx * s + dz * c)
 end
 
 local function hitboxAtOffset(enemy, hb, offsetDeg)
-    local pt = entity.get_player_hitbox_position(enemy, hb)
+    local pt = asVec3(entity.get_player_hitbox_position(enemy, hb))
     if not pt then return nil end
     if math.abs(offsetDeg) < 0.05 then return pt end
-    local pos = entity.get_player_position(enemy)
+    local pos = asVec3(entity.get_player_position(enemy))
     if not pos then return pt end
     -- engine: resolvedYaw = eyeYaw - rad(offset) -> rotate visual hitbox by -offset
     return rotateYawPoint(pt, Vector3.new(pos.X, pt.Y, pos.Z), -offsetDeg * RAD)
@@ -979,11 +965,11 @@ local function updatePosterior(st, enemy, now)
     local lby = (anim and anim.goal_feet_yaw) or entity.get_player_lby_deg(enemy) or 0
     local rawTwist = entity.get_player_twist_deg(enemy) or (anim and anim.desync) or 0
     local twistDeg = math.abs(rawTwist) <= 3.6 and (rawTwist * DEG) or rawTwist
-    local pos = entity.get_player_position(enemy)
+    local pos = asVec3(entity.get_player_position(enemy))
     local dEye = st.lastEyeYaw and norm(eyeYaw - st.lastEyeYaw) or 0
     local dLby = st.lastLby and norm(lby - st.lastLby) or 0
     local dPos = (st.lastPos and pos) and (pos - st.lastPos).Magnitude or 0
-    local vel = movement.get_velocity(enemy)
+    local vel = asVec3(movement.get_velocity(enemy))
     local horiz = vel and math.sqrt(vel.X * vel.X + vel.Z * vel.Z) or speed
 
     st.speed = speed
@@ -1068,13 +1054,15 @@ end
 -- Evaluate one (hypothesis, hitbox) pair through the full inverse-spread and
 -- penetration chain. Returns a shot plan with all compensated numeric gates.
 local function evaluatePlan(enemy, st, hyp, hb, origin, stats, now)
+    origin = asVec3(origin)
+    if not origin then return nil end
     local pt = hitboxAtOffset(enemy, hb, hyp.offset)
     if not pt then return nil end
     -- Latency / tickbase compensation: project the hitbox along the engine's
     -- 64Hz velocity so wall and lethal scoring match the server's aim time.
     local predTicks = clamp(gv(C.rage_predticks, 2), 0, 8)
     if predTicks > 0 then
-        local vel = movement.get_velocity(enemy)
+        local vel = asVec3(movement.get_velocity(enemy))
         if vel then
             local step = predTicks * 0.015625
             pt = pt + Vector3.new(vel.X * step, vel.Y * step, vel.Z * step)
@@ -1190,7 +1178,7 @@ end
 
 local function selectPrecisionPlan(now)
     if not gv(C.rage_enable, true) then FX.best = nil return nil end
-    local origin = client.eye_position()
+    local origin = localEye()
     if not origin then return nil end
     local stats = weaponStats()
     local hbs = activeHitboxes()
@@ -1319,7 +1307,7 @@ local function threatTimeline(head, now)
     local minETA = 99
     for _, e in ipairs(entity.get_enemies()) do
         if entity.is_alive(e) then
-            local eHead = entity.get_player_hitbox_position(e, "head")
+            local eHead = asVec3(entity.get_player_hitbox_position(e, "head"))
             if eHead and head then
                 local frac = trace.line(head, eHead)
                 if (frac or 0) > 0.98 then exposed += 1 end
@@ -1328,7 +1316,7 @@ local function threatTimeline(head, now)
                 st.visible = (frac or 0) > 0.98
                 if gv(C.aa_antipeek, true) then
                     for t = 1, horizon do
-                        local pred = movement.predict_position(e, t)
+                        local pred = asVec3(movement.predict_position(e, t))
                         if pred then
                             local pHead = Vector3.new(pred.X, pred.Y + 4.4, pred.Z)
                             local pf = trace.line(head, pHead)
@@ -1353,7 +1341,7 @@ local function defensiveYawSearch(head, now, dt)
     local _, camYawDeg = client.get_camera_angles_deg()
     local base = (camYawDeg or 0) * RAD
     local lim = clamp(gv(C.aa_limit, 72), 0, 86)
-    local origin = entity.get_player_position(entity.get_local_player())
+    local origin = asVec3(entity.get_player_position(entity.get_local_player()))
     if not head then return base * DEG, 1, 0 end
 
     local candidates = {}
@@ -1368,7 +1356,7 @@ local function defensiveYawSearch(head, now, dt)
     local threats = {}
     for _, e in ipairs(entity.get_enemies()) do
         if entity.is_alive(e) then
-            local p = entity.get_player_hitbox_position(e, "head")
+            local p = asVec3(entity.get_player_hitbox_position(e, "head"))
             if p then
                 local d = dist3(head, p)
                 threats[#threats + 1] = { enemy = e, point = p, weight = 1 / math.max(6, d) }
@@ -1444,7 +1432,7 @@ local function aaTick(now, dt)
     end
     local okI, info = pcall(aa.get_info)
     if not okI then info = nil end
-    local head = (info and info.server_head_pos) or client.eye_position()
+    local head = asVec3(info and info.server_head_pos) or localEye()
     local _, camYawDeg = client.get_camera_angles_deg()
     AA_RT.yaw = (camYawDeg or 0) * RAD
 
@@ -1482,7 +1470,7 @@ local function aaTick(now, dt)
         local sx, sz, w = 0, 0, 0
         for _, e in ipairs(entity.get_enemies()) do
             if entity.is_alive(e) then
-                local p = entity.get_player_hitbox_position(e, "head")
+                local p = asVec3(entity.get_player_hitbox_position(e, "head"))
                 if p then
                     local wt = 1 / math.max(4, dist3(head, p))
                     sx += (p.X - head.X) * wt; sz += (p.Z - head.Z) * wt; w += wt
@@ -1590,14 +1578,6 @@ client.set_event_callback("aim_fire", function(e)
         hitbox = (plan and plan.hitbox) or e.hitbox,
         hc = (plan and plan.hc) or e.hitchance,
     }
-    if gv(C.fx_tracer, true) then
-        local from = e.origin or client.eye_position()
-        local to = e.point or from
-        FX.shots[#FX.shots + 1] = {
-            from = from, to = to, t = globals.realtime(),
-            color = cget(C.esp_col_vis, 70, 235, 210),
-        }
-    end
     if gv(C.bal_dt, true) and FX.gate.open then
         local okC, charged = pcall(rage.is_double_tap_charged)
         local okS, shifting = pcall(rage.is_double_tap_shifting)
@@ -1630,22 +1610,9 @@ client.set_event_callback("aim_hit", function(e)
         FX.wallLossBias = clamp(FX.wallLossBias * lerp(1, ratio, 0.12), 0.45, 1.8)
         FX.wallThicknessBias = clamp(FX.wallThicknessBias * lerp(1, 1 / ratio, 0.06), 0.5, 1.7)
     end
-    local pt = e.target and entity.get_player_hitbox_position(e.target, e.hitbox or "head")
-    if pt and gv(C.fx_hitmarker, true) then
-        FX.impacts[#FX.impacts + 1] = { pos = pt, t = globals.realtime(), color = col3(255, 230, 90), hit = true }
-        if gv(C.snd_ksenable, true) or gv(C.snd_hsenable, true) then
-            pcall(sounds.play_spatial, "sparkle", pt, 0.55, 1.15)
-        end
-    end
-    if gv(C.fx_hitlog, true) then
-        local nm = e.target and entity.get_player_name(e.target) or "?"
-        FX.hitLines[#FX.hitLines + 1] = {
-            text = string.format("HIT %s | %s | %d dmg | %d%% | off %.0f",
-                tostring(nm), tostring(e.hitbox or "?"), math.floor(e.damage or 0),
-                math.floor(e.hitchance or 0), meta and meta.offset or 0),
-            t = globals.realtime(),
-        }
-        if #FX.hitLines > 6 then table.remove(FX.hitLines, 1) end
+    local pt = e.target and asVec3(entity.get_player_hitbox_position(e.target, e.hitbox or "head"))
+    if pt and (gv(C.snd_ksenable, true) or gv(C.snd_hsenable, true)) then
+        pcall(sounds.play_spatial, "sparkle", pt, 0.55, 1.15)
     end
 end)
 
@@ -1669,12 +1636,6 @@ client.set_event_callback("aim_miss", function(e)
     elseif e.reason == "occlusion" and st then
         FX.wallThicknessBias = clamp(FX.wallThicknessBias * 1.08, 0.5, 1.7)
         FX.wallLossBias = clamp(FX.wallLossBias * 1.05, 0.45, 1.8)
-    end
-    if e.target and gv(C.fx_impact, true) then
-        local pt = entity.get_player_hitbox_position(e.target, e.hitbox or "chest")
-        if pt then
-            FX.impacts[#FX.impacts + 1] = { pos = pt, t = globals.realtime(), color = col3(255, 90, 90), hit = false }
-        end
     end
 end)
 
@@ -1702,7 +1663,6 @@ end)
 
 client.set_event_callback("round_start", function()
     for k in pairs(RS) do RS[k] = nil end
-    FX.hitLines = {}
     FX.shotMeta = {}
     FX.wallLossBias, FX.wallThicknessBias = 1.0, 1.0
     CAL.locked, CAL.candidate, CAL.confirm = false, nil, 0
@@ -1723,248 +1683,13 @@ for _, key in ipairs({ "tag_enable", "tag_text", "tag_anim", "tag_speed" }) do
 end
 
 --====================================================================
--- 9. Visuals / precision HUD (API render only)
+-- 9. Visuals disabled (no render / render3d / chams pass)
 --====================================================================
-local function screenPos(p)
-    if not p then return nil end
-    local x, y, on = render.world_to_screen(p)
-    if x == nil or y == nil then return nil end
-    return x, y, on
-end
-
-local function drawSkeleton(e, c)
-    local parts = { "head", "chest", "pelvis", "right_arm", "left_arm", "right_leg", "left_leg" }
-    local pts = {}
-    for _, hb in ipairs(parts) do
-        local p = entity.get_player_hitbox_position(e, hb)
-        if p then
-            local x, y, on = screenPos(p)
-            if on == true then pts[hb] = { x, y } end
-        end
-    end
-    local bones = {
-        { "head", "chest" }, { "chest", "pelvis" },
-        { "chest", "right_arm" }, { "chest", "left_arm" },
-        { "pelvis", "right_leg" }, { "pelvis", "left_leg" },
-    }
-    for _, b in ipairs(bones) do
-        local a, c2 = pts[b[1]], pts[b[2]]
-        if a and c2 then render.line(a[1], a[2], c2[1], c2[2], c, 1.4) end
-    end
-end
-
-local function drawOovArrow(e, c, sw, sh)
-    local p = entity.get_player_hitbox_position(e, "head")
-    if not p then return end
-    local x, y, on = screenPos(p)
-    if on == true then return end
-    local cx, cy = sw / 2, sh / 2
-    local dx, dy = (x or cx) - cx, (y or cy) - cy
-    local a = math.atan2(dy, dx)
-    local pad = 42
-    local rx, ry = cx + math.cos(a) * (sw / 2 - pad), cy + math.sin(a) * (sh / 2 - pad)
-    local t1 = { rx + math.cos(a + 2.5) * 10, ry + math.sin(a + 2.5) * 10 }
-    local t2 = { rx + math.cos(a - 2.5) * 10, ry + math.sin(a - 2.5) * 10 }
-    render.triangle(vector(rx, ry), vector(t1[1], t1[2]), vector(t2[1], t2[2]), c, true, 1)
-end
-
-local function paintESP(now, sw, sh)
-    if not gv(C.esp_enable, true) then return end
-    local eye = client.eye_position()
-    local maxd = gv(C.esp_maxdist, 500)
-    local target = rage.get_target()
-    local colEnemy = cget(C.esp_col_enemy, 235, 65, 75)
-    local colVis = cget(C.esp_col_vis, 70, 235, 210)
-    local colFill = cget(C.esp_col_fill, 20, 24, 34)
-
-    for _, e in ipairs(entity.get_enemies()) do
-        if entity.is_alive(e) then
-            local pos = entity.get_player_position(e)
-            local head = entity.get_player_hitbox_position(e, "head")
-            local feet = entity.get_player_hitbox_position(e, "left_leg") or pos
-            if pos and head then
-                local dist = dist3(eye, head)
-                if dist <= maxd then
-                    local hx, hy, hon = screenPos(head)
-                    local fx, fy = screenPos(feet)
-                    local frac = trace.line(eye, head)
-                    local c = (frac or 0) > 0.98 and colVis or colEnemy
-                    local isTarget = target and (target.player == e or target.slot == entity.get_player_slot(e))
-                    if hon == true and hx and hy then
-                        local y1 = hy - 4
-                        local y2 = (fy and fy > hy + 8) and fy or hy + dist3(head, feet) * 4
-                        local halfW = clamp(4200 / math.max(20, dist), 9, 34)
-                        local x1, yTop = hx - halfW, y1
-                        local w, h = halfW * 2, math.max(18, y2 - y1)
-                        if gv(C.esp_fill, true) then render.rect_filled(x1, yTop, w, h, colFill, 2, 1) end
-                        if gv(C.esp_box, true) then render.rect(x1, yTop, w, h, isTarget and col3(255, 220, 70) or c, 2, 1.4, 2) end
-                        if gv(C.esp_skel, true) then drawSkeleton(e, c) end
-                        local ty = yTop - 14
-                        if gv(C.esp_name, true) then
-                            render.text(x1, ty, tostring(entity.get_player_name(e) or "?"), c, 12, true, false); ty -= 13
-                        end
-                        if gv(C.esp_weapon, true) then
-                            render.text(x1, ty, tostring(entity.get_player_weapon_name(e) or ""), col3(190, 195, 210), 11, true, false); ty -= 13
-                        end
-                        if gv(C.esp_dist, true) then
-                            render.text(x1, ty, string.format("%dm", math.floor(dist)), col3(170, 175, 190), 11, true, false)
-                        end
-                        local hp = entity.get_player_health(e) or 0
-                        local armor = entity.get_player_armor(e) or 0
-                        if gv(C.esp_health, true) then
-                            render.rect_filled(x1 - 6, yTop, 3, h, col3(25, 25, 30), 0, 1)
-                            render.rect_filled(x1 - 6, yTop + h * (1 - clamp(hp / 100, 0, 1)), 3, h * clamp(hp / 100, 0, 1),
-                                hp > 50 and col3(90, 235, 130) or (hp > 25 and col3(245, 195, 60) or col3(240, 65, 65)), 0, 2)
-                        end
-                        if gv(C.esp_armor, true) and armor > 0 then
-                            render.rect_filled(x1 + w + 3, yTop, 3, h, col3(25, 25, 30), 0, 1)
-                            render.rect_filled(x1 + w + 3, yTop + h * (1 - clamp(armor / 100, 0, 1)), 3, h * clamp(armor / 100, 0, 1), col3(90, 170, 255), 0, 2)
-                        end
-                    elseif gv(C.esp_oov, true) then
-                        drawOovArrow(e, c, sw, sh)
-                    end
-                end
-            end
-        end
-    end
-end
-
-local function paintEffects(now, sw, sh)
-    local life = gv(C.fx_lifetime, 0.45)
-    local keep = {}
-    for _, s in ipairs(FX.shots) do
-        if now - s.t <= life and gv(C.fx_tracer, true) then
-            local a = clamp(1 - (now - s.t) / life, 0, 1)
-            local fx, fy = screenPos(s.from)
-            local tx, ty = screenPos(s.to)
-            if fx and tx then
-                render.line(fx, fy, tx, ty, col3(s.color.R * 255 * a, s.color.G * 255 * a, s.color.B * 255 * a), 1.6, 2)
-            end
-            keep[#keep + 1] = s
-        end
-    end
-    FX.shots = keep
-
-    keep = {}
-    for _, im in ipairs(FX.impacts) do
-        if now - im.t <= life and (gv(C.fx_impact, true) or (im.hit and gv(C.fx_hitmarker, true))) then
-            if im.hit and gv(C.fx_hitmarker, true) then
-                local cx, cy = sw / 2, sh / 2
-                local gap, len, c = 6, 9, im.color
-                render.line(cx - gap - len, cy - gap - len, cx - gap, cy - gap, c, 1.6, 8)
-                render.line(cx + gap, cy - gap, cx + gap + len, cy - gap - len, c, 1.6, 8)
-                render.line(cx - gap - len, cy + gap + len, cx - gap, cy + gap, c, 1.6, 8)
-                render.line(cx + gap, cy + gap, cx + gap + len, cy + gap + len, c, 1.6, 8)
-            elseif not im.hit and gv(C.fx_impact, true) then
-                local x, y, on = screenPos(im.pos)
-                if on == true then render.circle(x, y, 3.5, im.color, 1.3, 3) end
-            end
-            keep[#keep + 1] = im
-        end
-    end
-    FX.impacts = keep
-
-    keep = {}
-    for _, l in ipairs(FX.hitLines) do
-        if now - l.t <= 4.5 and gv(C.fx_hitlog, true) then keep[#keep + 1] = l end
-    end
-    FX.hitLines = keep
-    for i, l in ipairs(FX.hitLines) do
-        render.text(14, sh / 2 + 40 + i * 15, l.text, col3(240, 210, 90), 12, true, false)
-    end
-
-    if gv(C.fx_target3d, true) and FX.best then
-        render3d.wire_box(CFrame.new(FX.best.point), Vector3.new(1.0, 1.0, 1.0), col3(255, 80, 80), 0.35, true)
-        render3d.ring(FX.best.point - Vector3.new(0, 0.8, 0), 1.6, 0.1, col3(255, 210, 70), 0.25, true)
-    end
-end
-
-local function paintHUD(now, dt)
-    local _, sh = render.screen_size()
-    if gv(C.fx_watermark, true) then
-        local fps = dt and dt > 0 and math.floor(1 / dt) or 0
-        local ping = math.floor((client.latency() or 0) * 1000)
-        local choke = globals.choke_ticks()
-        local wtext = string.format("dylan.cc | %d fps | %d ms | choke %d | %s",
-            fps, ping, choke, FX.gate.open and "PRECISION FIRE" or "GATE HOLD")
-        render.rect_filled(10, 10, render.measure_text(wtext, 12).X + 18, 24, col3(12, 14, 20), 4, 1)
-        render.text(19, 15, wtext, col3(90, 235, 215), 12, true, false)
-    end
-
-    if gv(C.fx_gatehud, true) then
-        local lines = {
-            string.format("C1 LETHAL %s | C2 ZERO %s | C3 WALL %s",
-                FX.gate.lethal and "+" or "-", FX.gate.zero and "+" or "-", FX.gate.wall and "+" or "-"),
-            string.format("inacc %.5f -> floor %.5f | wait %dt | spread %.5f",
-                BALL.inacc, BALL.floor, BALL.wait, BALL.spread),
-            string.format("seed %d | salt %d (%s) | shot %d | residual %.3f studs",
-                CAL.seed, CAL.salt, CAL.locked and "LOCK" or "SYNC", CAL.shot, FX.residual),
-            string.format("wallBias %.2f/%.2f | peekETA %dt | exposed %d",
-                FX.wallThicknessBias, FX.wallLossBias, FX.peekETA, FX.exposedCount),
-        }
-        if FX.best then
-            lines[#lines + 1] = string.format("plan %s %s | off %+.0f deg | dmg %.0f/%.0f | hc %.0f%% | %s",
-                tostring(FX.best.name or "?"), tostring(FX.best.hitbox), FX.best.offset,
-                FX.best.dmg, FX.best.hp, FX.best.hc, tostring(FX.best.mode))
-        end
-        for i, l in ipairs(lines) do
-            render.text(12, 42 + i * 15, l, col3(175, 220, 215), 11, true, false)
-        end
-    end
-
-    if gv(C.fx_indicator, true) then
-        if gv(C.rage_dt, false) and rage.is_dt_active() then
-            render.indicator(255, 190, 40, 255, "TICKBASE")
-        end
-        if gv(C.aa_enable, true) then
-            render.indicator(90, 235, 215, 255, string.format("AUTO AA | %s | ETA %dt | %s",
-                gv(C.aa_yawmode, "Auto Defensive"), FX.peekETA,
-                FX.exposedCount > 0 and "DEFEND" or "HOLD"))
-        end
-        if FX.best and FX.best.isWB then
-            render.indicator(255, 90, 90, 255, string.format("WALL %s | %d dmg | %.1f studs",
-                tostring(FX.best.hitbox), math.floor(FX.best.dmg), FX.best.thickness))
-        end
-        if not FX.gate.open and FX.best then
-            render.indicator(255, 140, 40, 255, "PRECISION GATE HOLD")
-        end
-    end
-end
-
-local function chamsTick()
-    if not gv(C.chams_enable, true) then
-        pcall(chams.set_enabled, false)
-        pcall(chams.clear_overrides)
-        return
-    end
-    pcall(chams.set_enabled, true)
-    local visC = cget(C.chams_vis_col, 90, 230, 255)
-    local occC = cget(C.chams_occ_col, 255, 60, 70)
-    pcall(chams.override_visible, visC, gv(C.chams_vis, "Neon"), 0.1)
-    pcall(chams.override_occluded, occC, gv(C.chams_occ, "Wireframe"), 0.25)
-    if gv(C.chams_target, true) and FX.best then
-        pcall(chams.apply_to_player, FX.best.enemy,
-            { Color = col3(255, 220, 70), Material = "Pulse", Transparency = 0.05 },
-            { Color = col3(255, 120, 40), Material = "Neon", Transparency = 0.12 })
-    end
-end
-
-client.set_event_callback("paint", function(dt)
-    render.clear()
-    render3d.clear()
-    local now = globals.realtime()
-    local sw, sh = render.screen_size()
-    pcall(paintESP, now, sw, sh)
-    pcall(paintEffects, now, sw, sh)
-    pcall(paintHUD, now, dt or globals.frametime())
-end)
-
 --====================================================================
 -- 10. 64Hz main loop
 --====================================================================
 local lastPlan = 0
 local lastBase = 0
-local lastChams = 0
 
 events.on_tick(function()
     local now = globals.curtime()
@@ -2006,10 +1731,6 @@ events.on_tick(function()
         pcall(plist.reset_all)
     end
     aaTick(now, dt)
-    if rt - lastChams >= 0.25 then
-        lastChams = rt
-        chamsTick()
-    end
 end)
 
 client.set_event_callback("shutdown", function()
@@ -2017,12 +1738,9 @@ client.set_event_callback("shutdown", function()
     pcall(rage.reset)
     pcall(rage.set_resolver_enabled, true)
     pcall(plist.reset_all)
-    pcall(chams.clear_overrides)
     pcall(sounds.reset_hitsound)
     pcall(sounds.reset_killsound)
     pcall(clantag.reset)
-    pcall(render.clear)
-    pcall(render3d.clear)
 end)
 
 configureResolverBaseline()
